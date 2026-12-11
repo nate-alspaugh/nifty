@@ -4,7 +4,7 @@
 
 **Local-first visual taste engine for macOS, powered by Rust, on-device Gemma 4, and MCP.**
 
-Capture screenshots, screen recordings, and social posts in one keystroke. Synthesize evolving visual taste locally on Apple Silicon, annotate exact UI details, and pipe grounded visual context straight into your AI coding agents.
+Capture screenshots, screen recordings, and social posts in one keystroke. Circle exact UI details, track how your visual taste evolves over time, and pipe grounded visual context straight into your AI coding agents.
 
 [![Download for macOS](https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon)-111113?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nate-alspaugh/nifty/releases/latest/download/Nifty-macOS.dmg)
 [![Rust + Tauri v2](https://img.shields.io/badge/Rust-Tauri%20v2-EE2E13?style=for-the-badge&logo=rust&logoColor=white)](#architecture)
@@ -13,7 +13,7 @@ Capture screenshots, screen recordings, and social posts in one keystroke. Synth
 
 <br />
 
-<img src="./docs/assets/nifty-library.png" alt="Nifty macOS Library — Collections, Masonry Grid, and On-Device AI Chat" width="100%" />
+<img src="./docs/assets/nifty-library.png" alt="Nifty macOS Library: Collections, Masonry Grid, and On-Device AI Chat" width="100%" />
 
 </div>
 
@@ -21,12 +21,50 @@ Capture screenshots, screen recordings, and social posts in one keystroke. Synth
 
 ## Why Nifty Exists
 
-Designers and builders constantly collect visual inspiration across screenshots, screen recordings, and X posts—then hit a wall the moment they try to translate that taste into code with an AI agent. Pasting a single screenshot lacks context, describing aesthetics in prose loses fidelity, and cloud moodboard tools sit completely disconnected from your IDE.
+Designers and builders constantly collect visual inspiration across screenshots, screen recordings, and X posts, then hit a wall the moment they try to translate that taste into shipped code with an AI agent. Dropping a single screenshot into a prompt lacks context, describing aesthetics in text loses fidelity, and cloud moodboard tools sit disconnected from your IDE.
 
-**Nifty bridges visual curation and AI-assisted engineering:**
-- **Zero-friction capture** (`⌘V` multi-image paste, drag & drop, screen recordings, or X/web URLs)
-- **100% local AI** running **Gemma 4 E2B** on Apple Silicon GPU via `litert-lm` (no cloud API keys, no telemetry)
-- **Visual grounding over MCP** (`nifty-mcp`), letting agents like Antigravity, Cursor, and Claude Code query `nifty://collection/<slug>` or `nifty://item/<id>` and receive structured taste briefs, observed palettes, designer notes, and **annotated screenshots with numbered highlights burned directly onto the pixels**
+**Nifty turns raw visual curation into structured, evolving context for AI engineering:**
+- **Zero-friction capture:** `⌘V` multi-image paste, drag & drop, FFmpeg-compressed screen recordings, and X/web URL ingestion.
+- **Visual grounding (`Box` & `Draw`):** Circle or box exact elements on images or paused video frames, attach critiques, and burn those numbered callouts directly onto the pixels returned over MCP.
+- **Longitudinal taste memory:** Every collection synthesizes a living **Taste Brief** on-device with **Gemma 4** and records a versioned **Taste Evolution Timeline** (`v1 → v2 → v3`) as your direction sharpens over days or weeks.
+- **100% local & private:** Rust core + WAL SQLite + on-device Gemma 4 E2B (`litert-lm` on Apple Silicon GPU) + standalone `nifty-mcp` stdio server. Zero cloud API keys, zero telemetry.
+
+---
+
+## Visual Grounding: Circling & Highlighting Exact Details
+
+When you save a full landing page or UI screenshot, you rarely love *everything* in the frame. You might love one button finish, one typographic scale jump, or one easing curve at `00:02.4` of a screen recording.
+
+<p align="center">
+  <img src="./docs/assets/nifty-highlights.png" alt="Nifty Detail View: Freehand circle and box highlights with designer notes, true pixel swatches, and dynamic mesh backdrop" width="100%" />
+</p>
+
+- **Freehand Circles & Bounding Boxes:** Switch between `Pan`, `Box`, and `Draw` right below the canvas to circle or frame any UI element and attach a numbered note (`#1`, `#2`). On screen recordings, pause at any millisecond to pin frame-specific motion notes (`timestamp_ms`).
+- **Burned-In MCP Image Grounding:** Passing normalized coordinates (`0.22, 0.42`) in raw JSON forces downstream coding agents to guess where a callout lands. Instead, [`nifty-mcp`](./src-tauri/src/bin/nifty_mcp.rs) renders your numbered highlight strokes directly onto the exported image bytes (and extracts exact paused video frames or multi-frame storyboards via [`media.rs`](./src-tauri/src/media.rs)) before returning them as MCP image blocks alongside the matching text comments.
+- **Pixel-Sharp Zoom on Tall Web Captures:** Full-page web captures (e.g. `2400 × 15927`) blur under GPU-rasterized CSS `transform: scale()`. [`AnnotatableImage.tsx`](./src/components/AnnotatableImage.tsx) sizes the image at real target pixels and uses `translate3d` strictly for smooth panning, keeping annotations razor-sharp at 500%+ zoom.
+
+---
+
+## Taste Development & Evolution Over Time
+
+Most AI workflows treat "design direction" as a static, one-shot prompt (*"make it minimal and dark"*). In practice, **taste is longitudinal**: you start a collection with two rough references, save five more over a week, circle details that resonate, edit out clichés you want to avoid, and converge on an unmistakable visual language.
+
+Nifty models taste as a **versioned, inspectable, human-in-the-loop memory**:
+
+<p align="center">
+  <img src="./docs/assets/nifty-taste-brief.png" alt="Nifty Collection View with Living Taste Brief Banner and Curated Masonry Grid" width="100%" />
+</p>
+
+<p align="center">
+  <img src="./docs/assets/nifty-taste-evolution.png" alt="Nifty Taste Evolution Timeline showing v1, v2, and v3 snapshots with AI Auto and Manual Edit attribution" width="100%" />
+</p>
+
+### How Longitudinal Taste Tracking Works Under the Hood
+1. **Continuous On-Device Synthesis:** Whenever a collection changes (or when you click **Evolve**), [`ai.rs`](./src-tauri/src/ai.rs) feeds the collection's visual descriptions, deterministic color palettes, your personal notes, and your numbered highlight critiques into local **Gemma 4 E2B** to synthesize a cohesive **Taste Brief**.
+2. **Versioned Snapshot History (`collection_taste_history`):** Every update appends an immutable snapshot to SQLite recording the version (`v1`, `v2`, `v3`), timestamp, item count at that moment, aggregated observed color palette, and provenance (`AI Auto` vs. `Edited by you`).
+3. **Human-in-the-Loop Curation & Rollback:** You can edit the Taste Brief directly at any time to lock in sharp constraints (like *"avoid soft SaaS gradients, eyebrow pills, and serif-italic mixing"*). Manual edits live cleanly in the same timeline, and any earlier snapshot can be restored in one click.
+4. **Debounced Concurrency Guard (`taste_generations`):** Pasting a batch of screenshots shouldn't thrash the local GPU or let an older inference pass overwrite a newer edit. [`lib.rs`](./src-tauri/src/lib.rs) coordinates debounced refreshes with a per-collection generation counter + Tokio semaphore so only the latest state commits.
+5. **Compounding Agent Context:** When Antigravity, Cursor, or Claude Code calls `get_collection_taste("nifty://collection/website-taste")`, it inherits the *accumulated judgment* of that entire evolution, not just an isolated image dump.
 
 ---
 
@@ -62,31 +100,19 @@ flowchart LR
 
 ---
 
-## AI Engineering Highlights
+## Additional AI & Systems Engineering Highlights
 
-Building Nifty surfaced several real-world multimodal systems challenges. A few of the core engineering decisions under the hood:
+### Hybrid Deterministic + Multimodal Pipeline (Knowing When *Not* to Use an LLM)
+Early prototypes asked the on-device 2B vision model to output hex palettes alongside descriptions. Small vision models reliably hallucinate generic CSS hex codes (`#FFD700`, `#8B0000`) instead of measuring true surface colors.
+- **Fix:** Pulled color extraction completely out of the LLM prompt and built deterministic **k-means pixel clustering in Rust** ([`src-tauri/src/colors.rs`](./src-tauri/src/colors.rs)) over sampled original pixels.
+- **Outcome:** Instant, exact hex palettes and single-layer zero-flicker mesh backdrops ([`MeshBackdrop.tsx`](./src/components/MeshBackdrop.tsx)), while reserving Gemma 4 strictly for semantic layout critique, tagging, scoped chat, and taste synthesis.
 
-### 1. Hybrid Deterministic + Multimodal Pipeline (Knowing When *Not* to Use an LLM)
-Early prototypes asked the on-device 2B vision model to return observed hex palettes alongside visual descriptions. Small vision models reliably hallucinate generic CSS hex codes (`#FFD700`, `#8B0000`) instead of reading true surface colors.
-- **Solution:** Pulled color extraction completely out of the LLM prompt and built a deterministic pixel-sampling **k-means clustering pipeline in Rust** ([`src-tauri/src/colors.rs`](./src-tauri/src/colors.rs)) over resized original image pixels.
-- **Result:** Instant, 100% accurate hex palettes and dynamic detail-view mesh backdrops, while reserving Gemma 4 strictly for what vision LLMs excel at: composition analysis, semantic tagging, recreate prompts, and taste synthesis.
+### Scoped On-Device RAG & Chat
+The floating chat drawer ([`ChatDrawer.tsx`](./src/components/ChatDrawer.tsx)) dynamically scopes its retrieval window to either the entire library or the active collection, grounding local Gemma 4 answers in real descriptions, observed palettes, designer notes, and visual highlights with clickable `nifty://item/...` references.
 
-### 2. Visual Grounding Over MCP (Burning Designer Highlights Into Image Bytes)
-When a designer circles a specific button, typographic pairing, or paused animation frame and leaves a note, passing raw normalized coordinates as JSON forces downstream coding agents to guess where `(0.74, 0.18)` lands visually.
-- **Solution:** [`src-tauri/src/bin/nifty_mcp.rs`](./src-tauri/src/bin/nifty_mcp.rs) renders numbered highlight boxes and freehand callouts **directly onto the exported JPEG/PNG image bytes** before returning them as MCP `image` content blocks alongside the matching numbered text annotations.
-- **Video Support:** For screen recordings, `nifty-mcp` dynamically extracts exact paused video frames at each annotation's `timestamp_ms` (or builds a multi-frame visual storyboard via `media.rs`) so agents can inspect motion choreography frame-by-frame.
-
-### 3. Living Collection Taste Synthesis & Versioned Memory
-Instead of static folders, every Nifty collection maintains an evolving **Taste Brief** synthesized by on-device Gemma 4 from the collection's items, designer notes, and highlight comments.
-- Every synthesis pass is versioned in SQLite (`taste_history`), giving designers a **Taste Evolution Timeline** to inspect how their direction shifted over time, manually refine the brief, and expose the latest truth directly through `get_collection_taste`.
-
-### 4. Scoped On-Device RAG & Chat
-The built-in chat drawer ([`ChatDrawer.tsx`](./src/components/ChatDrawer.tsx)) dynamically scopes its context to either the full library or the currently open collection—injecting item descriptions, palettes, personal notes, and highlight annotations into local Gemma 4 with clickable `nifty://item/...` citations.
-
-### 5. Native Performance & Media Systems Engineering
-- **Lean Video Capture:** Screen recordings and pasted X videos are auto-compressed to H.264 MP4 via `ffmpeg`, generating instant poster frames and playing 3-second hover previews in the masonry grid.
-- **Pixel-Sharp Zoom on 16,000px Web Captures:** Replaced GPU-blurred CSS `transform: scale()` on tall full-page web screenshots with true native pixel sizing + `translate3d` panning in [`AnnotatableImage.tsx`](./src/components/AnnotatableImage.tsx).
-- **Zero-Flicker Mesh Backdrops:** Single-layer radial-gradient backdrop sampling from true pixel palettes avoids multi-pass WebKit blur flicker when opening details.
+### Lean Video & Social Capture Pipeline
+- **Screen recordings:** Auto-compressed to lean H.264 MP4 via `ffmpeg` with instant poster frames and silent 3-second hover previews in the masonry grid.
+- **Social & web URLs:** Pasting an X/Twitter or web URL ([`url_import.rs`](./src-tauri/src/url_import.rs)) pulls images and videos via FxTwitter + `yt-dlp` + OpenGraph fallback right into your library.
 - **Signed In-App Auto-Updater:** Ships with Tauri v2's updater plugin, cryptographic `.sig` verification, background update checks ([`UpdateBanner.tsx`](./src/components/UpdateBanner.tsx)), and automated GitHub Releases publishing.
 
 ---
@@ -98,8 +124,8 @@ The built-in chat drawer ([`ChatDrawer.tsx`](./src/components/ChatDrawer.tsx)) d
 | Tool | Input | What It Returns |
 | :--- | :--- | :--- |
 | `list_collections` | *(none)* | All collections, item counts, taste summaries, and `nifty://collection/<slug>` URIs |
-| `get_collection_taste` | `collection`, `max_images?` | Curated Taste Brief, aggregated pixel palette, top recurring tags, designer notes, numbered visual highlights, recreate prompts, and up to 10 grounded reference screenshots |
-| `get_item` | `ref` (`nifty://item/<id>` or UUID prefix) | Full visual description, personal notes, observed swatches, recreate prompt, highlight annotations, and the annotated image (or extracted video frame / storyboard) |
+| `get_collection_taste` | `collection`, `max_images?` | Living Taste Brief, aggregated pixel palette, top recurring tags, designer notes, numbered visual highlights, recreate prompts, and up to 10 grounded reference screenshots |
+| `get_item` | `ref` (`nifty://item/<id>` or UUID prefix) | Full visual description, personal notes, observed swatches, recreate prompt, highlight annotations, and the annotated image (or extracted paused video frame / storyboard) |
 | `search_inspiration` | `query`, `collection?`, `limit?` | Full-text search across descriptions, tags, notes, and annotations |
 
 ### Wiring `nifty-mcp` Into Your Agent (Antigravity / Cursor / Claude)
@@ -124,9 +150,9 @@ Add it to your MCP config (e.g. `~/.gemini/config/mcp_config.json` or Claude/Cur
 }
 ```
 
-Then prompt your agent directly with URIs copied straight from Nifty:
+Then reference your evolving collections and pinned shots directly in prompts:
 
-> *"Build the hero and card grid using `nifty://collection/website-taste`, paying close attention to the typography treatment pinned in `nifty://item/f2659680`."*
+> *"Build the hero and card grid using `nifty://collection/website-taste`, paying close attention to the typography scale pinned in `nifty://item/e3ff7a73`."*
 
 ---
 
@@ -137,7 +163,7 @@ Then prompt your agent directly with URIs copied straight from Nifty:
 | **Desktop Runtime & Backend** | Rust, Tauri v2, Tokio, `rusqlite` (bundled WAL SQLite) |
 | **Frontend & Motion** | React 19, TypeScript, Tailwind CSS, Anime.js v4 |
 | **On-Device Multimodal AI** | Gemma 4 E2B (`.litertlm`) via `litert-lm` on Apple Silicon GPU |
-| **Media & Color Pipelines** | Rust `image` crate (k-means pixel swatches + annotation burning), `ffmpeg` / `ffprobe`, `yt-dlp`, FxTwitter API |
+| **Media & Color Pipelines** | Rust `image` crate (k-means pixel swatches + annotation burn-in), `ffmpeg` / `ffprobe`, `yt-dlp`, FxTwitter API |
 | **Agent Integration** | Custom standalone Rust MCP server (`nifty-mcp`) |
 | **Distribution** | Signed `.dmg` + Tauri v2 auto-updater (`latest.json` + `.sig`) via GitHub Releases |
 
@@ -152,12 +178,12 @@ nifty/
 │       ├── MasonryGrid.tsx           # 2:3 tall-capture clamping + 3s video previews
 │       ├── DetailModal.tsx           # Mesh backdrop, swatches, notes, tags, prompts
 │       ├── AnnotatableImage.tsx      # Box/Draw highlights, paused video pins, crisp pan/zoom
-│       ├── CollectionTasteBanner.tsx # Living Taste Brief + Evolution Timeline
+│       ├── CollectionTasteBanner.tsx # Living Taste Brief + Evolution Timeline modal
 │       ├── ChatDrawer.tsx            # Library & collection-scoped local Gemma 4 chat
 │       └── UpdateBanner.tsx          # Signed Tauri v2 in-app auto-updater UI
 ├── src-tauri/src/
-│   ├── lib.rs                  # Tauri commands, clipboard/drop handlers, updater wiring
-│   ├── db.rs                   # WAL SQLite schema, migrations, collections, taste history
+│   ├── lib.rs                  # Tauri commands, debounced taste refresh, updater wiring
+│   ├── db.rs                   # WAL SQLite schema, annotations, collection_taste_history
 │   ├── ai.rs                   # Local Gemma 4 inference, taste synthesis, scoped chat
 │   ├── colors.rs               # Deterministic Rust k-means pixel color extraction
 │   ├── media.rs                # FFmpeg compression, frame extraction, MCP annotation burn-in
@@ -165,7 +191,9 @@ nifty/
 │   └── bin/nifty_mcp.rs        # Standalone JSON-RPC stdio MCP server
 ├── scripts/publish-release.sh  # Signed DMG + updater bundle + GitHub Release publisher
 ├── .github/workflows/          # Automated macOS release workflow on v* tags
-└── docs/V2-CANVAS.md           # V2 spatial freeform canvas architecture notes
+└── docs/
+    ├── assets/                 # App screenshots (library, highlights, taste brief, timeline)
+    └── V2-CANVAS.md            # V2 spatial freeform canvas architecture notes
 ```
 
 ---
@@ -198,8 +226,8 @@ npm run tauri build
 
 - [x] Multi-image `⌘V` paste, drag & drop, screen recordings, and X/web URL capture
 - [x] Deterministic pixel color extraction + dynamic mesh backdrops
-- [x] On-device Gemma 4 vision tagging, scoped chat, and collection Taste Evolution Timeline
-- [x] Box & freehand visual highlights (including paused video frames) burned into MCP outputs
+- [x] On-device Gemma 4 vision tagging, scoped chat, and versioned Taste Evolution Timeline
+- [x] Freehand circle & box visual highlights (including paused video frames) burned into MCP outputs
 - [x] Standalone Rust MCP server (`nifty-mcp`)
 - [x] Signed macOS `.dmg` builds + in-app auto-updater
 - [ ] **V2 Freeform Spatial Canvas** per collection ([design spec](./docs/V2-CANVAS.md))
