@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body {
+    background-color: #ffffff;
+    color: #111113;
+  }
+
+  .dark body {
+    background-color: #0b0b0d;
+    color: #f5f5f7;
+  }
+}
+
+/* Custom minimal density range slider matching reference screenshot */
+input[type="range"].nifty-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].nifty-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: 9999px;
+  background: #e2e2e5;
+}
+
+.dark input[type="range"].nifty-slider::-webkit-slider-runnable-track {
+  background: #2e2e33;
+}
+
+input[type="range"].nifty-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: #111113;
+  margin-top: -5.5px;
+  transition: transform 140ms ease;
+}
+
+.dark input[type="range"].nifty-slider::-webkit-slider-thumb {
+  background: #f5f5f7;
+}
+
+input[type="range"].nifty-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.16);
+}
+
+/* Subtle custom scrollbars */
+.nifty-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.nifty-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.nifty-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.14);
+  border-radius: 9999px;
+}
+
+.dark .nifty-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* V2 Canvas subtle dot grid */
+.nifty-dot-grid {
+  background-image: radial-gradient(circle, rgba(17, 17, 19, 0.14) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.dark .nifty-dot-grid {
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Fine film grain overlay for mesh backdrop */
+.nifty-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E");
+}

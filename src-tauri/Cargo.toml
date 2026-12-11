@@ -1,0 +1,38 @@
+[package]
+name = "nifty"
+version = "0.1.0"
+description = "Nifty — Visual design inspiration library for macOS"
+authors = ["Nate Alspaugh"]
+edition = "2021"
+default-run = "nifty"
+
+[lib]
+name = "nifty_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "nifty"
+path = "src/main.rs"
+
+[[bin]]
+name = "nifty-mcp"
+path = "src/bin/nifty_mcp.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+arboard = "3"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
