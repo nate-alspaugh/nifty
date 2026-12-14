@@ -109,6 +109,16 @@ pub struct Settings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContextPack {
+    pub id: String,
+    pub note: String,
+    pub item_ids: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiAnalysisResult {
     pub description: String,
     pub tags: Vec<String>,

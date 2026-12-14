@@ -1,4 +1,7 @@
-use crate::models::{Annotation, AnnotationPoint, ChatMessage, Collection, ColorSwatch, Item, Settings, TasteEntry};
+use crate::models::{
+    Annotation, AnnotationPoint, ChatMessage, Collection, ColorSwatch, ContextPack, Item, Settings,
+    TasteEntry,
+};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::Path;
@@ -113,12 +116,21 @@ impl Database {
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS context_packs (
+                    id            TEXT PRIMARY KEY,
+                    note          TEXT NOT NULL DEFAULT '',
+                    item_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_at    INTEGER NOT NULL,
+                    updated_at    INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_items_trashed ON items(is_trashed);
                 CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_id);
                 CREATE INDEX IF NOT EXISTS idx_annotations_item ON item_annotations(item_id, created_at ASC);
                 CREATE INDEX IF NOT EXISTS idx_taste_collection ON collection_taste_history(collection_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_chat_scope ON chat_messages(scope_key, created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_context_packs_updated ON context_packs(updated_at DESC);
                 "#,
             )
             .map_err(|e| format!("Failed initializing schema: {e}"))?;
@@ -861,6 +873,25 @@ impl Database {
         Ok(())
     }
 
+    pub fn remove_item_from_collection(
+        &self,
+        item_id: &str,
+        collection_id: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().timestamp_millis();
+        self.conn
+            .execute(
+                "DELETE FROM collection_items WHERE collection_id = ?1 AND item_id = ?2",
+                params![collection_id, item_id],
+            )
+            .map_err(|e| format!("Failed removing item from collection: {e}"))?;
+        let _ = self.conn.execute(
+            "UPDATE collections SET updated_at = ?1 WHERE id = ?2",
+            params![now, collection_id],
+        );
+        Ok(())
+    }
+
     pub fn toggle_item_collection(&self, item_id: &str, collection_id: &str) -> Result<Item, String> {
         let exists: i64 = self
             .conn
@@ -1174,6 +1205,138 @@ impl Database {
             model_ready,
             mcp_binary_path,
         }
+    }
+
+    // --- Curated AI Context Packs (nifty://context/<id>) ---
+
+    pub fn upsert_context_pack(
+        &self,
+        existing_id: Option<&str>,
+        item_ids: &[String],
+        note: &str,
+    ) -> Result<ContextPack, String> {
+        let now = Utc::now().timestamp_millis();
+        // Deduplicate preserving order
+        let mut clean_ids: Vec<String> = Vec::new();
+        for id in item_ids {
+            if !clean_ids.contains(id) {
+                clean_ids.push(id.clone());
+            }
+        }
+        let ids_json = serde_json::to_string(&clean_ids).unwrap_or_else(|_| "[]".into());
+
+        if let Some(id) = existing_id.filter(|s| !s.trim().is_empty()) {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(1) FROM context_packs WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                self.conn
+                    .execute(
+                        "UPDATE context_packs SET note = ?1, item_ids_json = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![note, ids_json, now, id],
+                    )
+                    .map_err(|e| format!("Failed updating context pack: {e}"))?;
+                return self
+                    .get_context_pack(id)?
+                    .ok_or_else(|| "Context pack not found after update".into());
+            }
+        }
+
+        let short_id = Uuid::new_v4().simple().to_string()[..6].to_string();
+        self.conn
+            .execute(
+                "INSERT INTO context_packs (id, note, item_ids_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![short_id, note, ids_json, now],
+            )
+            .map_err(|e| format!("Failed creating context pack: {e}"))?;
+
+        Ok(ContextPack {
+            id: short_id,
+            note: note.to_string(),
+            item_ids: clean_ids,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_latest_context_pack(&self) -> Result<Option<ContextPack>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note, item_ids_json, created_at, updated_at FROM context_packs ORDER BY updated_at DESC LIMIT 1",
+            )
+            .map_err(|e| format!("Failed querying latest context pack: {e}"))?;
+
+        let mut rows = stmt
+            .query_map([], |r| {
+                let ids_json: String = r.get(2)?;
+                let item_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+                Ok(ContextPack {
+                    id: r.get(0)?,
+                    note: r.get(1)?,
+                    item_ids,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed reading context pack: {e}"))?;
+
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_context_pack(&self, raw_ref: &str) -> Result<Option<ContextPack>, String> {
+        let trimmed = raw_ref.trim();
+        let cleaned = trimmed
+            .strip_prefix("nifty://context/")
+            .or_else(|| trimmed.strip_prefix("nifty://pack/"))
+            .unwrap_or(trimmed)
+            .trim();
+
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("latest") || cleaned.eq_ignore_ascii_case("active") {
+            return self.get_latest_context_pack();
+        }
+
+        let like_pattern = format!("{cleaned}%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note, item_ids_json, created_at, updated_at FROM context_packs WHERE id = ?1 OR id LIKE ?2 ORDER BY updated_at DESC LIMIT 1",
+            )
+            .map_err(|e| format!("Failed querying context pack: {e}"))?;
+
+        let mut rows = stmt
+            .query_map(params![cleaned, like_pattern], |r| {
+                let ids_json: String = r.get(2)?;
+                let item_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+                Ok(ContextPack {
+                    id: r.get(0)?,
+                    note: r.get(1)?,
+                    item_ids,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed reading context pack: {e}"))?;
+
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_context_pack(&self, id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM context_packs WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed deleting context pack: {e}"))?;
+        Ok(())
     }
 }
 

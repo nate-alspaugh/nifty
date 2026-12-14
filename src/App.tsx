@@ -1,40 +1,46 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { animate, spring } from "animejs";
 import {
   ChevronDown,
   ClipboardPaste,
   Clock,
   FolderOpen,
-  Grid2x2,
   ImagePlus,
   Layers,
   LayoutGrid,
   Link2,
   Square,
-  Trash2,
   Upload,
 } from "lucide-react";
+import { BulkActionBar } from "./components/BulkActionBar";
 import { CanvasV2Preview } from "./components/CanvasV2Preview";
 import { ChatDrawer } from "./components/ChatDrawer";
 import { CollectionCard, NewCollectionCard } from "./components/CollectionCard";
 import { CollectionTasteBanner } from "./components/CollectionTasteBanner";
+import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
+import { ContextTray } from "./components/ContextTray";
 import { CreateCollectionModal } from "./components/CreateCollectionModal";
 import { DetailModal } from "./components/DetailModal";
+import { ImportProgressBar, type ImportProgressState } from "./components/ImportProgressBar";
 import { ImportUrlModal } from "./components/ImportUrlModal";
 import { MasonryGrid } from "./components/MasonryGrid";
 import { SettingsModal } from "./components/SettingsModal";
 import { TopNav } from "./components/TopNav";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { api, formatCollectionRef, formatItemRef } from "./lib/api";
+import { api, formatCollectionRef, formatContextRef, formatItemRef } from "./lib/api";
 import type {
   AnnotationPoint,
   Collection,
   CollectionViewMode,
+  ContextPack,
+  ImportBatchDoneEvent,
+  ImportBatchStartEvent,
+  ImportBatchUpdateEvent,
+  ImportGhostPreview,
+  ImportItemAddedEvent,
   Item,
-  LibraryScope,
   Settings,
   SortOrder,
   TasteEntry,
@@ -65,7 +71,6 @@ function isMediaFilePath(path: string): boolean {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TopTab>("library");
-  const [scope, setScope] = useState<LibraryScope>("all");
   const [sortOrder, setSortOrder] = useState<SortOrder>("recent");
   const [searchQuery, setSearchQuery] = useState("");
   const [cardScale, setCardScale] = useState<number>(3);
@@ -80,6 +85,15 @@ export default function App() {
   );
 
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const lastSelectedIdRef = useRef<string | null>(null);
+  const [pendingDeleteItems, setPendingDeleteItems] = useState<Item[]>([]);
+  const [contextPack, setContextPack] = useState<ContextPack | null>(null);
+  const [contextTrayOpen, setContextTrayOpen] = useState(false);
+  const [importGhosts, setImportGhosts] = useState<ImportGhostPreview[]>([]);
+  const [importProgress, setImportProgress] = useState<ImportProgressState | null>(null);
+  const [justAddedIds, setJustAddedIds] = useState<Set<string>>(() => new Set());
+  const importDoneTimerRef = useRef<number | null>(null);
   const [settings, setSettings] = useState<Settings>({
     modelPath: "",
     litertBin: "",
@@ -102,13 +116,6 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  const scopeUnderlineRef = useRef<HTMLDivElement | null>(null);
-  const scopeBtnRefs = useRef<Record<LibraryScope, HTMLButtonElement | null>>({
-    all: null,
-    unsorted: null,
-    trash: null,
-  });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -155,7 +162,7 @@ export default function App() {
   const loadItems = useCallback(async () => {
     try {
       const list = await api.listItems({
-        scope,
+        scope: "all",
         collectionId: activeCollectionId,
         search: searchQuery,
         sort: sortOrder,
@@ -164,10 +171,11 @@ export default function App() {
     } catch (err) {
       console.error("Failed loading items", err);
     }
-  }, [scope, activeCollectionId, searchQuery, sortOrder]);
+  }, [activeCollectionId, searchQuery, sortOrder]);
 
   useEffect(() => {
     api.getSettings().then(setSettings).catch(console.error);
+    api.getActiveContextPack().then(setContextPack).catch(console.error);
     loadCollections();
     loadAllLibraryItems();
   }, [loadCollections, loadAllLibraryItems]);
@@ -176,17 +184,132 @@ export default function App() {
     loadItems();
   }, [loadItems]);
 
-  // Listen to live background Gemma 4 updates (items & collection taste)
+  // Clear bulk selection when navigating between views or changing search
+  useEffect(() => {
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  }, [activeTab, activeCollectionId, searchQuery]);
+
+  // Listen to live streaming import progress + background Gemma 4 updates
   useEffect(() => {
     let unlistenItem: (() => void) | undefined;
     let unlistenTasteSync: (() => void) | undefined;
     let unlistenTasteDone: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenBatchStart: (() => void) | undefined;
+    let unlistenBatchUpdate: (() => void) | undefined;
+    let unlistenItemAdded: (() => void) | undefined;
+    let unlistenBatchDone: (() => void) | undefined;
 
     listen<string>("nifty://import-progress", (event) => {
       showToast(event.payload);
     }).then((fn) => {
       unlistenProgress = fn;
+    });
+
+    listen<ImportBatchStartEvent>("nifty://import-batch-start", (event) => {
+      const p = event.payload;
+      if (importDoneTimerRef.current) {
+        window.clearTimeout(importDoneTimerRef.current);
+        importDoneTimerRef.current = null;
+      }
+      setImportGhosts((prev) => [
+        ...p.ghosts,
+        ...prev.filter((g) => !g.slotId.startsWith(`${p.batchId}-`)),
+      ]);
+      setImportProgress({
+        batchId: p.batchId,
+        label: p.label,
+        completed: 0,
+        total: p.total,
+        done: false,
+      });
+    }).then((fn) => {
+      unlistenBatchStart = fn;
+    });
+
+    listen<ImportBatchUpdateEvent>("nifty://import-batch-update", (event) => {
+      const p = event.payload;
+      if (p.ghosts) {
+        const nextGhosts = p.ghosts;
+        setImportGhosts((prev) => [
+          ...nextGhosts,
+          ...prev.filter((g) => !g.slotId.startsWith(`${p.batchId}-`)),
+        ]);
+      }
+      setImportProgress((prev) => ({
+        batchId: p.batchId,
+        label: p.label,
+        completed: p.completed,
+        total: p.total,
+        done: prev?.batchId === p.batchId ? prev.done : false,
+      }));
+    }).then((fn) => {
+      unlistenBatchUpdate = fn;
+    });
+
+    listen<ImportItemAddedEvent>("nifty://import-item-added", (event) => {
+      const p = event.payload;
+      if (p.slotId) {
+        setImportGhosts((prev) => prev.filter((g) => g.slotId !== p.slotId));
+      } else {
+        setImportGhosts((prev) => {
+          const idx = prev.findIndex((g) => g.slotId.startsWith(`${p.batchId}-`));
+          if (idx < 0) return prev;
+          return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+        });
+      }
+
+      setItems((prev) => [p.item, ...prev.filter((it) => it.id !== p.item.id)]);
+      setAllLibraryItems((prev) => [p.item, ...prev.filter((it) => it.id !== p.item.id)]);
+      setJustAddedIds((prev) => {
+        const next = new Set(prev);
+        next.add(p.item.id);
+        return next;
+      });
+      window.setTimeout(() => {
+        setJustAddedIds((prev) => {
+          if (!prev.has(p.item.id)) return prev;
+          const next = new Set(prev);
+          next.delete(p.item.id);
+          return next;
+        });
+      }, 750);
+
+      setImportProgress((prev) =>
+        prev && prev.batchId === p.batchId
+          ? { ...prev, completed: p.completed, total: p.total }
+          : prev,
+      );
+      loadCollections();
+    }).then((fn) => {
+      unlistenItemAdded = fn;
+    });
+
+    listen<ImportBatchDoneEvent>("nifty://import-batch-done", (event) => {
+      const p = event.payload;
+      setImportGhosts((prev) => prev.filter((g) => !g.slotId.startsWith(`${p.batchId}-`)));
+      if (p.error || p.completed === 0) {
+        setImportProgress((prev) => (prev?.batchId === p.batchId ? null : prev));
+        return;
+      }
+      setImportProgress({
+        batchId: p.batchId,
+        label:
+          p.completed === 1
+            ? "Added 1 item"
+            : `Added ${p.completed} items`,
+        completed: p.completed,
+        total: p.total,
+        done: true,
+      });
+      if (importDoneTimerRef.current) window.clearTimeout(importDoneTimerRef.current);
+      importDoneTimerRef.current = window.setTimeout(() => {
+        setImportProgress((prev) => (prev?.batchId === p.batchId ? null : prev));
+        importDoneTimerRef.current = null;
+      }, 1700);
+    }).then((fn) => {
+      unlistenBatchDone = fn;
     });
 
     listen<Item>("nifty://item-updated", (event) => {
@@ -227,6 +350,10 @@ export default function App() {
       unlistenTasteSync?.();
       unlistenTasteDone?.();
       unlistenProgress?.();
+      unlistenBatchStart?.();
+      unlistenBatchUpdate?.();
+      unlistenItemAdded?.();
+      unlistenBatchDone?.();
     };
   }, [loadCollections, showToast]);
 
@@ -247,22 +374,9 @@ export default function App() {
             showToast("Drop PNG, JPG, WebP, GIF, MOV, MP4, or WebM files.");
             return;
           }
-          const hasVideo = mediaPaths.some((p) =>
-            /\.(mov|mp4|m4v|webm|mkv)$/i.test(p),
-          );
-          if (hasVideo) {
-            showToast("Compressing screen recording…");
-          }
           try {
-            const added = await api.importImagePaths(mediaPaths, activeCollectionId);
-            await Promise.all([loadItems(), loadAllLibraryItems(), loadCollections()]);
-            showToast(
-              added.length === 1
-                ? settings.modelReady
-                  ? `${added[0].mediaType === "video" ? "Clip" : "Screenshot"} added · Analyzing with Gemma 4…`
-                  : `${added[0].mediaType === "video" ? "Clip" : "Screenshot"} added`
-                : `${added.length} items added`,
-            );
+            await api.importImagePaths(mediaPaths, activeCollectionId);
+            await loadCollections();
           } catch (err) {
             showToast(String(err));
           }
@@ -275,53 +389,16 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [activeCollectionId, loadItems, loadAllLibraryItems, loadCollections, settings.modelReady, showToast]);
-
-  // Animate scope underline with anime.js
-  useLayoutEffect(() => {
-    if (activeTab !== "library" || activeCollectionId) return;
-    const btn = scopeBtnRefs.current[scope];
-    const bar = scopeUnderlineRef.current;
-    if (!btn || !bar) return;
-    animate(bar, {
-      translateX: btn.offsetLeft,
-      width: btn.offsetWidth,
-      ease: spring({ bounce: 0.16, duration: 340 }),
-    });
-  }, [scope, activeTab, activeCollectionId]);
+  }, [activeCollectionId, loadCollections, showToast]);
 
   const handlePasteScreenshot = useCallback(async () => {
     try {
-      const created = await api.pasteFromClipboard(activeCollectionId);
-      if (created.length === 0) return;
-      if (!activeCollectionId && scope === "trash") {
-        setScope("all");
-      }
-      const createdIds = new Set(created.map((i) => i.id));
-      const reversed = created.slice().reverse();
-      setItems((prev) => [...reversed, ...prev.filter((i) => !createdIds.has(i.id))]);
-      setAllLibraryItems((prev) => [
-        ...reversed,
-        ...prev.filter((i) => !createdIds.has(i.id)),
-      ]);
+      await api.pasteFromClipboard(activeCollectionId);
       loadCollections();
-      if (created.length === 1) {
-        showToast(
-          settings.modelReady
-            ? "Pasted from clipboard · Analyzing with Gemma 4…"
-            : "Pasted from clipboard",
-        );
-      } else {
-        showToast(
-          settings.modelReady
-            ? `Pasted ${created.length} images · Analyzing with Gemma 4…`
-            : `Pasted ${created.length} images`,
-        );
-      }
     } catch (err) {
       showToast(String(err));
     }
-  }, [activeCollectionId, scope, loadCollections, settings.modelReady, showToast]);
+  }, [activeCollectionId, loadCollections, showToast]);
 
   const handleUploadFiles = useCallback(async () => {
     try {
@@ -351,54 +428,22 @@ export default function App() {
       const paths = Array.isArray(selected) ? selected : [selected];
       if (paths.length === 0) return;
 
-      if (paths.some((p) => /\.(mov|mp4|m4v|webm|mkv)$/i.test(p))) {
-        showToast("Compressing screen recording…");
-      }
-
-      const added = await api.importImagePaths(paths, activeCollectionId);
-      if (!activeCollectionId && scope === "trash") {
-        setScope("all");
-      }
-      await Promise.all([loadItems(), loadAllLibraryItems(), loadCollections()]);
-      showToast(
-        added.length === 1
-          ? settings.modelReady
-            ? "Screenshot uploaded · Analyzing with Gemma 4…"
-            : "Screenshot uploaded"
-          : `${added.length} screenshots uploaded`,
-      );
+      await api.importImagePaths(paths, activeCollectionId);
+      await loadCollections();
     } catch (err) {
       showToast(String(err));
     }
-  }, [activeCollectionId, scope, loadItems, loadAllLibraryItems, loadCollections, settings.modelReady, showToast]);
+  }, [activeCollectionId, loadCollections, showToast]);
 
   const handleImportFromUrl = useCallback(
     async (url: string) => {
-      const created = await api.importFromUrl(url, activeCollectionId);
-      if (created.length === 0) return;
-      if (!activeCollectionId && scope === "trash") {
-        setScope("all");
-      }
-      const createdIds = new Set(created.map((i) => i.id));
-      const reversed = created.slice().reverse();
-      setItems((prev) => [...reversed, ...prev.filter((i) => !createdIds.has(i.id))]);
-      setAllLibraryItems((prev) => [
-        ...reversed,
-        ...prev.filter((i) => !createdIds.has(i.id)),
-      ]);
+      await api.importFromUrl(url, activeCollectionId);
       loadCollections();
-      showToast(
-        created.length === 1
-          ? settings.modelReady
-            ? "Imported from link · Analyzing with Gemma 4…"
-            : "Imported from link"
-          : `Imported ${created.length} items from link · Analyzing with Gemma 4…`,
-      );
     },
-    [activeCollectionId, scope, loadCollections, settings.modelReady, showToast],
+    [activeCollectionId, loadCollections],
   );
 
-  // Global keyboard shortcuts: Cmd+V to paste, Cmd+K to search
+  // Global keyboard shortcuts: Cmd+V to paste, Cmd+K to search, Cmd+A / Esc for bulk select
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -406,6 +451,12 @@ export default function App() {
         target?.tagName === "INPUT" ||
         target?.tagName === "TEXTAREA" ||
         target?.isContentEditable;
+      const modalOpen =
+        showSettings ||
+        showCreateCollection ||
+        showImportUrl ||
+        pendingDeleteItems.length > 0 ||
+        Boolean(selectedItemId);
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -414,13 +465,31 @@ export default function App() {
         return;
       }
 
+      if (e.key === "Escape" && !inField && !modalOpen && selectedIds.size > 0) {
+        e.preventDefault();
+        setSelectedIds(new Set());
+        lastSelectedIdRef.current = null;
+        return;
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "a" &&
+        !inField &&
+        !modalOpen &&
+        items.length > 0 &&
+        (activeTab === "library" || Boolean(activeCollectionId))
+      ) {
+        e.preventDefault();
+        setSelectedIds(new Set(items.map((it) => it.id)));
+        return;
+      }
+
       if (
         (e.metaKey || e.ctrlKey) &&
         e.key.toLowerCase() === "v" &&
         !inField &&
-        !showSettings &&
-        !showCreateCollection &&
-        !showImportUrl
+        !modalOpen
       ) {
         e.preventDefault();
         handlePasteScreenshot();
@@ -428,7 +497,18 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handlePasteScreenshot, showSettings, showCreateCollection, showImportUrl]);
+  }, [
+    handlePasteScreenshot,
+    showSettings,
+    showCreateCollection,
+    showImportUrl,
+    pendingDeleteItems.length,
+    selectedItemId,
+    selectedIds.size,
+    items,
+    activeTab,
+    activeCollectionId,
+  ]);
 
   const handleSelectTab = (tab: TopTab) => {
     setActiveTab(tab);
@@ -586,37 +666,210 @@ export default function App() {
     }
   };
 
-  const handleTrashItem = async (item: Item) => {
-    await api.trashItem(item.id);
-    setItems((prev) => prev.filter((it) => it.id !== item.id));
-    setAllLibraryItems((prev) => prev.filter((it) => it.id !== item.id));
-    if (selectedItemId === item.id) setSelectedItemId(null);
+  const handleToggleSelect = useCallback(
+    (item: Item, shiftKey: boolean) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastSelectedIdRef.current) {
+          const anchorIdx = items.findIndex((i) => i.id === lastSelectedIdRef.current);
+          const targetIdx = items.findIndex((i) => i.id === item.id);
+          if (anchorIdx >= 0 && targetIdx >= 0) {
+            const [lo, hi] = anchorIdx < targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+            for (let i = lo; i <= hi; i++) {
+              next.add(items[i].id);
+            }
+            return next;
+          }
+        }
+        if (next.has(item.id)) {
+          next.delete(item.id);
+        } else {
+          next.add(item.id);
+        }
+        return next;
+      });
+      lastSelectedIdRef.current = item.id;
+    },
+    [items],
+  );
+
+  const handleBulkToggleCollection = async (
+    collectionId: string,
+    currentlyAllIn: boolean,
+  ) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const colName = collections.find((c) => c.id === collectionId)?.name ?? "collection";
+    if (currentlyAllIn) {
+      await api.bulkRemoveFromCollection(ids, collectionId);
+      await Promise.all([loadItems(), loadAllLibraryItems(), loadCollections()]);
+      showToast(
+        ids.length === 1
+          ? `Removed 1 item from "${colName}"`
+          : `Removed ${ids.length} items from "${colName}"`,
+      );
+    } else {
+      await api.bulkAddToCollection(ids, collectionId);
+      await Promise.all([loadItems(), loadAllLibraryItems(), loadCollections()]);
+      showToast(
+        ids.length === 1
+          ? `Added 1 item to "${colName}"`
+          : `Added ${ids.length} items to "${colName}"`,
+      );
+    }
+  };
+
+  const handleBulkCreateAndAddCollection = async (name: string) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const created = await api.createCollection(name);
+    await api.bulkAddToCollection(ids, created.id);
+    await Promise.all([loadItems(), loadAllLibraryItems(), loadCollections()]);
+    showToast(
+      ids.length === 1
+        ? `Added 1 item to "${created.name}"`
+        : `Added ${ids.length} items to "${created.name}"`,
+    );
+  };
+
+  const handleBulkAddToContext = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const existing = contextPack?.itemIds ?? [];
+    const merged = [...existing];
+    for (const id of ids) {
+      if (!merged.includes(id)) merged.push(id);
+    }
+    const saved = await api.saveContextPack({
+      id: contextPack?.id ?? null,
+      itemIds: merged,
+      note: contextPack?.note ?? "",
+    });
+    setContextPack(saved);
+    setContextTrayOpen(true);
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+    showToast(
+      ids.length === 1
+        ? "Staged 1 item in AI Context"
+        : `Staged ${ids.length} items in AI Context`,
+    );
+  };
+
+  const handleRemoveFromContext = async (itemId: string) => {
+    if (!contextPack) return;
+    const nextIds = contextPack.itemIds.filter((id) => id !== itemId);
+    if (nextIds.length === 0) {
+      await api.clearContextPack(contextPack.id);
+      setContextPack(null);
+      setContextTrayOpen(false);
+      return;
+    }
+    const saved = await api.saveContextPack({
+      id: contextPack.id,
+      itemIds: nextIds,
+      note: contextPack.note,
+    });
+    setContextPack(saved);
+  };
+
+  const handleUpdateContextNote = async (note: string) => {
+    if (!contextPack || contextPack.itemIds.length === 0) return;
+    const saved = await api.saveContextPack({
+      id: contextPack.id,
+      itemIds: contextPack.itemIds,
+      note,
+    });
+    setContextPack(saved);
+  };
+
+  const handleClearContext = async () => {
+    if (!contextPack) return;
+    await api.clearContextPack(contextPack.id);
+    setContextPack(null);
+    setContextTrayOpen(false);
+    showToast("Cleared AI Context Window");
+  };
+
+  const handleCopyContextLink = useCallback(async () => {
+    if (!contextPack) return;
+    const refStr = formatContextRef(contextPack.id);
+    try {
+      await navigator.clipboard.writeText(refStr);
+      showToast(`Copied ${refStr}`);
+    } catch {
+      showToast(refStr);
+    }
+  }, [contextPack, showToast]);
+
+  const handleBulkRemoveFromCollection = async () => {
+    if (!activeCollection) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    await api.bulkRemoveFromCollection(ids, activeCollection.id);
+    const removedSet = new Set(ids);
+    setItems((prev) => prev.filter((it) => !removedSet.has(it.id)));
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+    await Promise.all([loadAllLibraryItems(), loadCollections()]);
+    showToast(
+      ids.length === 1
+        ? `Removed 1 item from "${activeCollection.name}"`
+        : `Removed ${ids.length} items from "${activeCollection.name}"`,
+    );
+  };
+
+  const handleConfirmDelete = async () => {
+    if (pendingDeleteItems.length === 0) return;
+    const targets = pendingDeleteItems;
+    const ids = targets.map((t) => t.id);
+    const idSet = new Set(ids);
+    if (ids.length === 1) {
+      await api.deleteItemPermanently(ids[0]);
+    } else {
+      await api.bulkDeleteItemsPermanently(ids);
+    }
+    setPendingDeleteItems([]);
+    setItems((prev) => prev.filter((it) => !idSet.has(it.id)));
+    setAllLibraryItems((prev) => prev.filter((it) => !idSet.has(it.id)));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+    if (contextPack && contextPack.itemIds.some((id) => idSet.has(id))) {
+      const remaining = contextPack.itemIds.filter((id) => !idSet.has(id));
+      if (remaining.length === 0) {
+        api.clearContextPack(contextPack.id).catch(console.error);
+        setContextPack(null);
+        setContextTrayOpen(false);
+      } else {
+        api
+          .saveContextPack({ id: contextPack.id, itemIds: remaining, note: contextPack.note })
+          .then(setContextPack)
+          .catch(console.error);
+      }
+    }
+    if (selectedItemId && idSet.has(selectedItemId)) setSelectedItemId(null);
     await loadCollections();
-    showToast("Moved to Trash");
+    showToast(ids.length === 1 ? "Deleted permanently" : `Deleted ${ids.length} items permanently`);
   };
 
-  const handleRestoreItem = async (item: Item) => {
-    await api.restoreItem(item.id);
-    setItems((prev) => prev.filter((it) => it.id !== item.id));
-    if (selectedItemId === item.id) setSelectedItemId(null);
-    await Promise.all([loadCollections(), loadAllLibraryItems()]);
-    showToast("Restored to Library");
-  };
+  // Resolve selected items for BulkActionBar live checkmarks + Context Tray items
+  const selectedItemsList = useMemo(
+    () => items.filter((it) => selectedIds.has(it.id)),
+    [items, selectedIds],
+  );
 
-  const handleDeletePermanently = async (item: Item) => {
-    await api.deleteItemPermanently(item.id);
-    setItems((prev) => prev.filter((it) => it.id !== item.id));
-    setAllLibraryItems((prev) => prev.filter((it) => it.id !== item.id));
-    if (selectedItemId === item.id) setSelectedItemId(null);
-    await loadCollections();
-    showToast("Deleted permanently");
-  };
-
-  const handleEmptyTrash = async () => {
-    await api.emptyTrash();
-    setItems([]);
-    showToast("Trash emptied");
-  };
+  const contextItems = useMemo(() => {
+    if (!contextPack || contextPack.itemIds.length === 0) return [];
+    const byId = new Map<string, Item>();
+    for (const it of allLibraryItems) byId.set(it.id, it);
+    for (const it of items) byId.set(it.id, it);
+    return contextPack.itemIds
+      .map((id) => byId.get(id))
+      .filter((it): it is Item => Boolean(it));
+  }, [contextPack, allLibraryItems, items]);
 
   // Resolve selected item from current grid OR full library catalog (e.g. when opened from Chat!)
   const selectedIndex = useMemo(
@@ -657,110 +910,48 @@ export default function App() {
         {/* VIEW A: LIBRARY */}
         {activeTab === "library" && !activeCollection && (
           <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-neutral-100 pb-3 pt-2 dark:border-neutral-800/80">
-              <div className="relative flex items-center gap-6">
-                <div
-                  ref={scopeUnderlineRef}
-                  className="pointer-events-none absolute -bottom-[13px] left-0 h-[2px] rounded-full bg-[#111113] dark:bg-white"
+            <div className="mb-4 flex items-center justify-end gap-4 pt-1">
+              <div className="flex items-center gap-2 text-neutral-400 dark:text-neutral-500">
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <input
+                  type="range"
+                  min={1}
+                  max={5}
+                  step={1}
+                  value={cardScale}
+                  onChange={(e) => setCardScale(Number(e.target.value))}
+                  aria-label="Grid card size"
+                  className="nifty-slider w-[88px]"
                 />
-                {(
-                  [
-                    { id: "all", label: "All" },
-                    { id: "unsorted", label: "Unsorted" },
-                    { id: "trash", label: "Trash" },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    ref={(el) => {
-                      scopeBtnRefs.current[tab.id] = el;
-                    }}
-                    type="button"
-                    onClick={() => setScope(tab.id)}
-                    className={`flex items-center gap-1.5 text-[14.5px] font-medium transition-colors ${
-                      scope === tab.id
-                        ? "text-neutral-950 dark:text-white"
-                        : "text-neutral-400 hover:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
-                    }`}
-                  >
-                    {tab.id === "all" && <Grid2x2 className="h-3.5 w-3.5" />}
-                    <span>{tab.label}</span>
-                  </button>
-                ))}
+                <Square className="h-3.5 w-3.5" />
               </div>
 
-              <div className="flex items-center gap-4">
-                {scope === "trash" && items.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleEmptyTrash}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-3 text-[12.5px] font-medium text-red-600 transition hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Empty Trash</span>
-                  </button>
-                )}
-
-                <div className="flex items-center gap-2 text-neutral-400 dark:text-neutral-500">
-                  <LayoutGrid className="h-3.5 w-3.5" />
-                  <input
-                    type="range"
-                    min={1}
-                    max={5}
-                    step={1}
-                    value={cardScale}
-                    onChange={(e) => setCardScale(Number(e.target.value))}
-                    aria-label="Grid card size"
-                    className="nifty-slider w-[88px]"
-                  />
-                  <Square className="h-3.5 w-3.5" />
-                </div>
-
-                <div className="relative flex items-center">
-                  <Clock className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-neutral-500" />
-                  <select
-                    value={sortOrder}
-                    onChange={(e) => setSortOrder(e.target.value as SortOrder)}
-                    className="h-8 appearance-none rounded-full border border-neutral-200/90 bg-white pl-8 pr-7 text-[12.5px] font-medium text-neutral-700 outline-none transition hover:border-neutral-300 dark:border-neutral-800 dark:bg-[#141417] dark:text-neutral-300"
-                  >
-                    <option value="recent">Most recent</option>
-                    <option value="oldest">Oldest first</option>
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-neutral-400" />
-                </div>
+              <div className="relative flex items-center">
+                <Clock className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-neutral-500" />
+                <select
+                  value={sortOrder}
+                  onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+                  className="h-8 appearance-none rounded-full border border-neutral-200/90 bg-white pl-8 pr-7 text-[12.5px] font-medium text-neutral-700 outline-none transition hover:border-neutral-300 dark:border-neutral-800 dark:bg-[#141417] dark:text-neutral-300"
+                >
+                  <option value="recent">Most recent</option>
+                  <option value="oldest">Oldest first</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-neutral-400" />
               </div>
             </div>
 
-            {scope === "all" && !searchQuery.trim() && (
-              <section className="mb-6">
-                <div className="nifty-scroll flex items-stretch gap-3.5 overflow-x-auto pb-1">
-                  <NewCollectionCard
-                    compact
-                    onClick={() => setShowCreateCollection(true)}
-                  />
-                  {collections.slice(0, 6).map((col) => (
-                    <CollectionCard
-                      key={col.id}
-                      collection={col}
-                      compact
-                      onOpen={handleOpenCollection}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {items.length > 0 ? (
+            {items.length > 0 || importGhosts.length > 0 ? (
               <MasonryGrid
                 items={items}
+                ghosts={importGhosts}
+                justAddedIds={justAddedIds}
+                selectedIds={selectedIds}
                 columnCount={columnCount}
-                isTrashView={scope === "trash"}
                 onSelectItem={(item) => setSelectedItemId(item.id)}
+                onToggleSelect={handleToggleSelect}
                 onCopyItem={handleCopyItem}
                 onCopyItemRef={handleCopyItemRef}
-                onTrashItem={handleTrashItem}
-                onRestoreItem={handleRestoreItem}
-                onDeletePermanently={handleDeletePermanently}
+                onDeleteItem={(item) => setPendingDeleteItems([item])}
               />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center py-20 text-center">
@@ -770,40 +961,32 @@ export default function App() {
                 <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-neutral-900 dark:text-neutral-100">
                   {searchQuery
                     ? `No matches for "${searchQuery}"`
-                    : scope === "trash"
-                      ? "Trash is empty"
-                      : scope === "unsorted"
-                        ? "Everything is organized"
-                        : "Your inspiration board is ready"}
+                    : "Your inspiration board is ready"}
                 </h2>
                 <p className="mt-1.5 max-w-[360px] text-[13.5px] leading-relaxed text-neutral-400 dark:text-neutral-500">
-                  {scope === "trash"
-                    ? "Deleted screenshots will appear here until you empty the trash."
-                    : "Press ⌘V anywhere to paste screenshots, drag images into this window, or upload from Finder."}
+                  Press ⌘V anywhere to paste screenshots, drag images into this window, or upload from Finder.
                 </p>
-                {scope !== "trash" && (
-                  <div className="mt-5 flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handlePasteScreenshot}
-                      className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white transition hover:opacity-90 dark:bg-white dark:text-[#111113]"
-                    >
-                      <ClipboardPaste className="h-3.5 w-3.5" />
-                      <span>Paste Screenshot</span>
-                      <kbd className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] dark:bg-black/15">
-                        ⌘V
-                      </kbd>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleUploadFiles}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 transition hover:bg-neutral-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-900"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Upload</span>
-                    </button>
-                  </div>
-                )}
+                <div className="mt-5 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handlePasteScreenshot}
+                    className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white transition hover:opacity-90 dark:bg-white dark:text-[#111113]"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5" />
+                    <span>Paste Screenshot</span>
+                    <kbd className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] dark:bg-black/15">
+                      ⌘V
+                    </kbd>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUploadFiles}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 transition hover:bg-neutral-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-900"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Upload</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -947,16 +1130,18 @@ export default function App() {
                 items={items}
                 onSwitchToGrid={() => setCollectionViewMode("grid")}
               />
-            ) : items.length > 0 ? (
+            ) : items.length > 0 || importGhosts.length > 0 ? (
               <MasonryGrid
                 items={items}
+                ghosts={importGhosts}
+                justAddedIds={justAddedIds}
+                selectedIds={selectedIds}
                 columnCount={columnCount}
                 onSelectItem={(item) => setSelectedItemId(item.id)}
+                onToggleSelect={handleToggleSelect}
                 onCopyItem={handleCopyItem}
                 onCopyItemRef={handleCopyItemRef}
-                onTrashItem={handleTrashItem}
-                onRestoreItem={handleRestoreItem}
-                onDeletePermanently={handleDeletePermanently}
+                onDeleteItem={(item) => setPendingDeleteItems([item])}
               />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center py-16 text-center">
@@ -993,6 +1178,51 @@ export default function App() {
       {/* IN-APP AUTO-UPDATER NOTIFICATION PILL */}
       <UpdateBanner />
 
+      {/* STREAMING IMPORT PROGRESS BAR */}
+      {importProgress && (
+        <ImportProgressBar
+          progress={importProgress}
+          hasBulkBar={selectedIds.size > 0}
+        />
+      )}
+
+      {/* FLOATING BULK ACTION BAR */}
+      {selectedIds.size > 0 && (
+        <BulkActionBar
+          selectedItems={selectedItemsList}
+          totalCount={items.length}
+          collections={collections}
+          activeCollection={activeCollection}
+          onSelectAll={() => setSelectedIds(new Set(items.map((it) => it.id)))}
+          onClearSelection={() => {
+            setSelectedIds(new Set());
+            lastSelectedIdRef.current = null;
+          }}
+          onToggleCollection={handleBulkToggleCollection}
+          onCreateAndAddCollection={handleBulkCreateAndAddCollection}
+          onRemoveFromCollection={handleBulkRemoveFromCollection}
+          onAddToContext={handleBulkAddToContext}
+          onRequestDelete={() => {
+            if (selectedItemsList.length > 0) setPendingDeleteItems(selectedItemsList);
+          }}
+        />
+      )}
+
+      {/* FLOATING BOTTOM-LEFT AI CONTEXT WINDOW TRAY */}
+      {contextPack && contextItems.length > 0 && (
+        <ContextTray
+          pack={contextPack}
+          items={contextItems}
+          open={contextTrayOpen}
+          onToggleOpen={setContextTrayOpen}
+          onRemoveItem={handleRemoveFromContext}
+          onUpdateNote={handleUpdateContextNote}
+          onClear={handleClearContext}
+          onCopyLink={handleCopyContextLink}
+          onOpenItem={(itemId) => setSelectedItemId(itemId)}
+        />
+      )}
+
       {/* FLOATING BOTTOM-RIGHT CONTEXT-AWARE LOCAL GEMMA 4 CHAT */}
       <ChatDrawer
         activeCollection={activeCollection}
@@ -1021,7 +1251,17 @@ export default function App() {
 
       {/* TOAST PILL */}
       {toast && (
-        <div className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#111113] px-4 py-2 text-[13px] font-medium text-white shadow-[0_12px_32px_-8px_rgba(0,0,0,0.35)] dark:bg-white dark:text-[#111113]">
+        <div
+          style={{
+            bottom:
+              selectedIds.size > 0 && importProgress
+                ? 136
+                : selectedIds.size > 0 || importProgress
+                  ? 80
+                  : 24,
+          }}
+          className="pointer-events-none fixed left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#111113] px-4 py-2 text-[13px] font-medium text-white shadow-[0_12px_32px_-8px_rgba(0,0,0,0.35)] transition-[bottom] duration-200 dark:bg-white dark:text-[#111113]"
+        >
           {toast}
         </div>
       )}
@@ -1052,9 +1292,16 @@ export default function App() {
             setSelectedItemId(null);
             setShowSettings(true);
           }}
-          onTrash={handleTrashItem}
-          onRestore={handleRestoreItem}
-          onDeletePermanently={handleDeletePermanently}
+          onDelete={(item) => setPendingDeleteItems([item])}
+        />
+      )}
+
+      {/* CONFIRM PERMANENT DELETE MODAL (Single or Bulk) */}
+      {pendingDeleteItems.length > 0 && (
+        <ConfirmDeleteModal
+          items={pendingDeleteItems}
+          onCancel={() => setPendingDeleteItems([])}
+          onConfirm={handleConfirmDelete}
         />
       )}
 

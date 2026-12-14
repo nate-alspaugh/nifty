@@ -2,8 +2,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use nifty_lib::ai::{annotation_region_label, format_timestamp_ms};
 use nifty_lib::db::{default_macos_db_path, slugify, Database};
 use nifty_lib::media::{
-    build_video_storyboard, encode_annotated_for_mcp, encode_dynamic_annotated_for_mcp,
-    extract_video_frame,
+    build_masonry_board_for_mcp, build_video_storyboard, encode_annotated_for_mcp,
+    encode_dynamic_annotated_for_mcp, extract_video_frame,
 };
 use nifty_lib::models::Item;
 use serde_json::{json, Value};
@@ -132,7 +132,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_collection_taste",
-            "description": "Inspect a Nifty collection to extract its visual taste and design direction. Accepts a collection name, ID, or nifty://collection/... URI. Returns the curated Taste Brief, aggregated color palette, top recurring tags, designer notes, visual highlight callouts, recreate prompts, and up to 6 actual reference screenshots (with numbered highlights drawn directly onto annotated shots).",
+            "description": "Inspect a Nifty collection to extract its complete visual taste and design direction. Accepts a collection name, ID, or nifty://collection/... URI. Returns the curated Taste Brief, aggregated pixel palette, top recurring tags, designer notes, visual highlight callouts, recreate prompts, stitched masonry board(s) covering the entire collection (12 items per flat board with numbered #1, #2... badges), plus full-res loupe images for items with circled highlights.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -140,14 +140,35 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Collection name, ID, slug, or nifty://collection/... URI (e.g. 'Branding' or 'nifty://collection/branding')"
                     },
+                    "include_images": {
+                        "type": "boolean",
+                        "description": "Whether to attach stitched masonry board(s) and highlight loupes (default true)"
+                    },
                     "max_images": {
                         "type": "integer",
-                        "description": "Maximum number of reference screenshots to include as visual image blocks (default 6, max 10)",
-                        "minimum": 0,
-                        "maximum": 10
+                        "description": "Optional override: set 0 for text-only, or cap total image blocks returned (default 10)"
                     }
                 },
                 "required": ["collection"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_context",
+            "description": "Retrieve a curated AI Context Window pack created in Nifty via multi-select (`nifty://context/<id>` or `'latest'`). Returns the designer's optional context note, aggregated color palette, tags, detailed item notes & highlights, a flat stitched masonry board of the exact selected items, plus full-res burned-in highlight shots for any annotated picks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Context URI (`nifty://context/<id>`), short ID, or `'latest'` for the active Context Window"
+                    },
+                    "include_images": {
+                        "type": "boolean",
+                        "description": "Whether to attach stitched masonry board and highlight loupes (default true)"
+                    }
+                },
+                "required": ["ref"],
                 "additionalProperties": false
             }
         },
@@ -208,6 +229,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<Vec<Value>, String> {
     match name {
         "list_collections" => tool_list_collections(&db),
         "get_collection_taste" => tool_get_collection_taste(&db, args),
+        "get_context" => tool_get_context(&db, args),
         "get_item" => tool_get_item(&db, args),
         "search_inspiration" => tool_search_inspiration(&db, args),
         _ => Err(format!("Unknown tool: {name}")),
@@ -267,11 +289,14 @@ fn tool_get_collection_taste(db: &Database, args: &Value) -> Result<Vec<Value>, 
         .get("collection")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required argument: collection".to_string())?;
-    let max_images = args
+    let include_images = args
+        .get("include_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let max_blocks = args
         .get("max_images")
         .and_then(|v| v.as_u64())
-        .unwrap_or(6)
-        .min(10) as usize;
+        .map(|n| n as usize);
 
     let col = db
         .find_collection_by_ref(query)?
@@ -285,10 +310,103 @@ fn tool_get_collection_taste(db: &Database, args: &Value) -> Result<Vec<Value>, 
         })]);
     }
 
+    let mut md = String::new();
+    md.push_str(&format!("# Visual Taste Brief — {}\n", col.name));
+    md.push_str(&format!(
+        "Ref: `{}` · {} saves\n\n",
+        collection_ref(&col.name, &col.id),
+        items.len()
+    ));
+
+    if let Some(taste) = &col.latest_taste {
+        let origin = if taste.source == "manual" {
+            "edited by designer"
+        } else {
+            "AI-synthesized"
+        };
+        md.push_str(&format!(
+            "## Curated Taste Direction (v{}, {})\n{}\n\n",
+            col.taste_version_count.max(1),
+            origin,
+            taste.summary
+        ));
+    }
+
+    append_aggregated_taste_md(&mut md, &items);
+
+    let mut content = vec![json!({
+        "type": "text",
+        "text": md
+    })];
+
+    let allow_images = include_images && max_blocks != Some(0);
+    if allow_images {
+        let budget = max_blocks.unwrap_or(10).min(12);
+        append_masonry_and_loupes(&mut content, &items, budget);
+    }
+
+    Ok(content)
+}
+
+fn tool_get_context(db: &Database, args: &Value) -> Result<Vec<Value>, String> {
+    let reference = args
+        .get("ref")
+        .and_then(|v| v.as_str())
+        .unwrap_or("latest");
+    let include_images = args
+        .get("include_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let pack = db
+        .get_context_pack(reference)?
+        .ok_or_else(|| format!("Context window '{reference}' not found in Nifty. Select items in Nifty and click Add to Context first."))?;
+
+    let mut items = Vec::new();
+    for id in &pack.item_ids {
+        if let Ok(Some(item)) = db.get_item(id) {
+            if !item.is_trashed {
+                items.push(item);
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(vec![json!({
+            "type": "text",
+            "text": format!("Context window `nifty://context/{}` currently has 0 items.", pack.id)
+        })]);
+    }
+
+    let mut md = format!("# Nifty AI Context Window `nifty://context/{}`\n", pack.id);
+    md.push_str(&format!("Curated selection · {} items\n\n", items.len()));
+
+    if !pack.note.trim().is_empty() {
+        md.push_str(&format!(
+            "## Designer Context Note\n{}\n\n",
+            pack.note.trim()
+        ));
+    }
+
+    append_aggregated_taste_md(&mut md, &items);
+
+    let mut content = vec![json!({
+        "type": "text",
+        "text": md
+    })];
+
+    if include_images {
+        append_masonry_and_loupes(&mut content, &items, 10);
+    }
+
+    Ok(content)
+}
+
+fn append_aggregated_taste_md(md: &mut String, items: &[Item]) {
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
     let mut color_counts: HashMap<String, (String, usize)> = HashMap::new();
 
-    for item in &items {
+    for item in items {
         for tag in &item.tags {
             *tag_counts.entry(tag.clone()).or_insert(0) += 1;
         }
@@ -309,28 +427,6 @@ fn tool_get_collection_taste(db: &Database, args: &Value) -> Result<Vec<Value>, 
         .collect();
     ranked_colors.sort_by(|a, b| b.2.cmp(&a.2));
 
-    let mut md = String::new();
-    md.push_str(&format!("# Visual Taste Brief — {}\n", col.name));
-    md.push_str(&format!(
-        "Ref: `{}` · {} screenshots\n\n",
-        collection_ref(&col.name, &col.id),
-        items.len()
-    ));
-
-    if let Some(taste) = &col.latest_taste {
-        let origin = if taste.source == "manual" {
-            "edited by designer"
-        } else {
-            "AI-synthesized"
-        };
-        md.push_str(&format!(
-            "## Curated Taste Direction (v{}, {})\n{}\n\n",
-            col.taste_version_count.max(1),
-            origin,
-            taste.summary
-        ));
-    }
-
     if !ranked_tags.is_empty() {
         let tag_str: Vec<String> = ranked_tags
             .iter()
@@ -349,24 +445,69 @@ fn tool_get_collection_taste(db: &Database, args: &Value) -> Result<Vec<Value>, 
         md.push_str(&format!("## Observed Color Palette\n{}\n\n", color_str.join(" · ")));
     }
 
-    md.push_str("## Reference Items\n");
+    md.push_str("## Reference Items (numbered to match the attached masonry board)\n");
     for (idx, item) in items.iter().enumerate() {
         md.push_str(&format_item_summary(idx + 1, item));
         md.push('\n');
     }
+}
 
-    let mut content = vec![json!({
-        "type": "text",
-        "text": md
-    })];
+/// Attaches 1 stitched masonry board per 12 items (covering 100% of the set visually)
+/// plus full-res burned-in highlight shots for items that have circled annotations.
+fn append_masonry_and_loupes(content: &mut Vec<Value>, items: &[Item], max_image_blocks: usize) {
+    if max_image_blocks == 0 || items.is_empty() {
+        return;
+    }
 
-    for item in items.iter().take(max_images) {
-        if let Some(img_block) = make_image_block(item) {
-            content.push(img_block);
+    let mut attached = 0usize;
+
+    // 1. Stitched masonry boards (12 items per flat board, up to 6 boards = 72 items)
+    for (chunk_idx, chunk) in items.chunks(12).take(6).enumerate() {
+        if attached >= max_image_blocks {
+            break;
+        }
+        let start_num = chunk_idx * 12 + 1;
+        let entries: Vec<(usize, &str)> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let raw_ratio = if item.width > 0 {
+                    item.height as f32 / item.width as f32
+                } else {
+                    1.0
+                };
+                // Prefer full file on tall pages so top-crop stays crisp; otherwise thumb_path for speed
+                let chosen = if item.media_type != "video" && raw_ratio > 1.5 && Path::new(&item.file_path).exists() {
+                    item.file_path.as_str()
+                } else if Path::new(&item.thumb_path).exists() {
+                    item.thumb_path.as_str()
+                } else {
+                    item.file_path.as_str()
+                };
+                (start_num + i, chosen)
+            })
+            .collect();
+
+        if let Some((bytes, mime)) = build_masonry_board_for_mcp(&entries, 1520) {
+            content.push(json!({
+                "type": "image",
+                "data": BASE64.encode(bytes),
+                "mimeType": mime
+            }));
+            attached += 1;
         }
     }
 
-    Ok(content)
+    // 2. Full-res loupe shots ONLY for items where the designer explicitly circled/boxed details
+    for item in items.iter().filter(|it| !it.annotations.is_empty()) {
+        if attached >= max_image_blocks {
+            break;
+        }
+        if let Some(img_block) = make_image_block(item) {
+            content.push(img_block);
+            attached += 1;
+        }
+    }
 }
 
 fn tool_get_item(db: &Database, args: &Value) -> Result<Vec<Value>, String> {
@@ -374,6 +515,11 @@ fn tool_get_item(db: &Database, args: &Value) -> Result<Vec<Value>, String> {
         .get("ref")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required argument: ref".to_string())?;
+    if reference.trim().starts_with("nifty://context/")
+        || reference.trim().starts_with("nifty://pack/")
+    {
+        return tool_get_context(db, args);
+    }
     let include_image = args
         .get("include_image")
         .and_then(|v| v.as_bool())

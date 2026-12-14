@@ -6,13 +6,76 @@ pub mod models;
 pub mod url_import;
 
 use db::Database;
-use models::{AnnotationPoint, ChatMessage, ChatReply, Collection, Item, Settings, TasteEntry};
+use models::{
+    AnnotationPoint, ChatMessage, ChatReply, Collection, ContextPack, Item, Settings, TasteEntry,
+};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportGhostPreview {
+    slot_id: String,
+    preview_path: Option<String>,
+    is_video: bool,
+    label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBatchStartEvent {
+    batch_id: String,
+    total: usize,
+    label: String,
+    ghosts: Vec<ImportGhostPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBatchUpdateEvent {
+    batch_id: String,
+    total: usize,
+    completed: usize,
+    label: String,
+    ghosts: Option<Vec<ImportGhostPreview>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportItemAddedEvent {
+    batch_id: String,
+    slot_id: Option<String>,
+    completed: usize,
+    total: usize,
+    item: Item,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBatchDoneEvent {
+    batch_id: String,
+    completed: usize,
+    total: usize,
+    error: Option<String>,
+}
+
+fn is_video_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mov" | "mp4" | "m4v" | "webm" | "mkv"
+            )
+        })
+        .unwrap_or(false)
+}
 
 struct AppState {
     db: Arc<Mutex<Database>>,
@@ -311,8 +374,6 @@ async fn paste_from_clipboard(
         .map_err(|e| format!("Clipboard task failed: {e}"))?;
 
     if let Some(url) = copied_url {
-        let host = url_import::host_label(&url);
-        let _ = app.emit("nifty://import-progress", format!("Fetching media from {host}…"));
         return ingest_from_url(app, &state, url, collection_id).await;
     }
 
@@ -320,7 +381,80 @@ async fn paste_from_clipboard(
     let bytes = tokio::task::spawn_blocking(media::read_clipboard_image_bytes)
         .await
         .map_err(|e| format!("Clipboard task failed: {e}"))??;
-    let item = ingest_bytes(app, &state, &bytes, "Pasted screenshot", collection_id, None)?;
+
+    let batch_id = Uuid::new_v4().to_string();
+    let slot_id = format!("{batch_id}-0");
+    let _ = app.emit(
+        "nifty://import-batch-start",
+        ImportBatchStartEvent {
+            batch_id: batch_id.clone(),
+            total: 1,
+            label: "Pasting screenshot…".to_string(),
+            ghosts: vec![ImportGhostPreview {
+                slot_id: slot_id.clone(),
+                preview_path: None,
+                is_video: false,
+                label: "Pasting screenshot…".to_string(),
+            }],
+        },
+    );
+
+    let app_dir = state.app_dir.clone();
+    let saved_res = tokio::task::spawn_blocking(move || media::save_image_bytes(&app_dir, &bytes))
+        .await
+        .map_err(|e| format!("Image processing failed: {e}"))?;
+
+    let saved = match saved_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = app.emit(
+                "nifty://import-batch-done",
+                ImportBatchDoneEvent {
+                    batch_id,
+                    completed: 0,
+                    total: 1,
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let item = match finalize_saved_item(&app, &state, saved, "Pasted screenshot", collection_id, None) {
+        Ok(it) => it,
+        Err(err) => {
+            let _ = app.emit(
+                "nifty://import-batch-done",
+                ImportBatchDoneEvent {
+                    batch_id,
+                    completed: 0,
+                    total: 1,
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let _ = app.emit(
+        "nifty://import-item-added",
+        ImportItemAddedEvent {
+            batch_id: batch_id.clone(),
+            slot_id: Some(slot_id),
+            completed: 1,
+            total: 1,
+            item: item.clone(),
+        },
+    );
+    let _ = app.emit(
+        "nifty://import-batch-done",
+        ImportBatchDoneEvent {
+            batch_id,
+            completed: 1,
+            total: 1,
+            error: None,
+        },
+    );
     Ok(vec![item])
 }
 
@@ -331,8 +465,6 @@ async fn import_from_url(
     url: String,
     collection_id: Option<String>,
 ) -> Result<Vec<Item>, String> {
-    let host = url_import::host_label(&url);
-    let _ = app.emit("nifty://import-progress", format!("Fetching media from {host}…"));
     ingest_from_url(app, &state, url, collection_id).await
 }
 
@@ -342,57 +474,174 @@ async fn ingest_from_url(
     url: String,
     collection_id: Option<String>,
 ) -> Result<Vec<Item>, String> {
-    let downloaded = tokio::task::spawn_blocking(move || url_import::fetch_media_from_url(&url))
+    let host = url_import::host_label(&url);
+    let batch_id = Uuid::new_v4().to_string();
+    let initial_slot = format!("{batch_id}-init");
+
+    let _ = app.emit(
+        "nifty://import-batch-start",
+        ImportBatchStartEvent {
+            batch_id: batch_id.clone(),
+            total: 1,
+            label: format!("Fetching media from {host}…"),
+            ghosts: vec![ImportGhostPreview {
+                slot_id: initial_slot,
+                preview_path: None,
+                is_video: false,
+                label: format!("Fetching from {host}…"),
+            }],
+        },
+    );
+
+    let downloaded = match tokio::task::spawn_blocking(move || url_import::fetch_media_from_url(&url))
         .await
-        .map_err(|e| format!("URL import task failed: {e}"))??;
+        .map_err(|e| format!("URL import task failed: {e}"))
+    {
+        Ok(Ok(d)) => d,
+        Ok(Err(err)) | Err(err) => {
+            let _ = app.emit(
+                "nifty://import-batch-done",
+                ImportBatchDoneEvent {
+                    batch_id,
+                    completed: 0,
+                    total: 1,
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let total = downloaded.files.len();
+    let ghosts: Vec<ImportGhostPreview> = downloaded
+        .files
+        .iter()
+        .enumerate()
+        .map(|(idx, (p, _))| {
+            let is_vid = is_video_extension(p);
+            ImportGhostPreview {
+                slot_id: format!("{batch_id}-{idx}"),
+                preview_path: if is_vid {
+                    None
+                } else {
+                    Some(p.to_string_lossy().to_string())
+                },
+                is_video: is_vid,
+                label: if is_vid {
+                    "Compressing clip…".to_string()
+                } else {
+                    "Processing image…".to_string()
+                },
+            }
+        })
+        .collect();
+
+    let _ = app.emit(
+        "nifty://import-batch-update",
+        ImportBatchUpdateEvent {
+            batch_id: batch_id.clone(),
+            total,
+            completed: 0,
+            label: if total == 1 {
+                format!("Processing media from {host}…")
+            } else {
+                format!("Processing {total} items from {host}…")
+            },
+            ghosts: Some(ghosts.clone()),
+        },
+    );
 
     let mut created = Vec::new();
-    for (temp_path, suggested_title) in &downloaded.files {
+    for (idx, (temp_path, suggested_title)) in downloaded.files.iter().enumerate() {
+        let slot_id = ghosts[idx].slot_id.clone();
+        let is_vid = ghosts[idx].is_video;
+
+        let _ = app.emit(
+            "nifty://import-batch-update",
+            ImportBatchUpdateEvent {
+                batch_id: batch_id.clone(),
+                total,
+                completed: idx,
+                label: if is_vid {
+                    format!("Compressing clip {} of {}…", idx + 1, total)
+                } else if total > 1 {
+                    format!("Saving {} of {}…", idx + 1, total)
+                } else {
+                    format!("Saving from {host}…")
+                },
+                ghosts: None,
+            },
+        );
+
         let app_dir = state.app_dir.clone();
         let path_clone = temp_path.clone();
 
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = match tokio::task::spawn_blocking(move || {
             media::save_media_from_path(&app_dir, &path_clone)
         })
         .await
-        .map_err(|e| format!("Media processing failed: {e}"))??;
-
-        let (item, model_ready) = {
-            let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-            let ready = db.get_settings_dto(resolve_mcp_binary_path()).model_ready;
-            let status = if ready { "analyzing" } else { "no_model" };
-            let item = db.insert_item(
-                &saved.id,
-                suggested_title,
-                &saved.media_type,
-                saved.duration_ms,
-                &saved.file_path,
-                &saved.thumb_path,
-                Some(&downloaded.source_url),
-                saved.width,
-                saved.height,
-                &saved.colors,
-                status,
-                collection_id.as_deref(),
-            )?;
-            (item, ready)
+        .map_err(|e| format!("Media processing failed: {e}"))
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) | Err(err) => {
+                let _ = app.emit(
+                    "nifty://import-batch-done",
+                    ImportBatchDoneEvent {
+                        batch_id,
+                        completed: created.len(),
+                        total,
+                        error: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
         };
 
-        if model_ready {
-            spawn_local_gemma_analysis(
-                app.clone(),
-                Arc::clone(&state.db),
-                Arc::clone(&state.ai_semaphore),
-                Arc::clone(&state.taste_generations),
-                item.id.clone(),
-                item.media_type.clone(),
-                item.file_path.clone(),
-                item.thumb_path.clone(),
-                item.duration_ms,
-            );
-        }
-        created.push(item);
+        let item = match finalize_saved_item(
+            &app,
+            &state,
+            saved,
+            suggested_title,
+            collection_id.clone(),
+            Some(&downloaded.source_url),
+        ) {
+            Ok(it) => it,
+            Err(err) => {
+                let _ = app.emit(
+                    "nifty://import-batch-done",
+                    ImportBatchDoneEvent {
+                        batch_id,
+                        completed: created.len(),
+                        total,
+                        error: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+        created.push(item.clone());
+        let _ = app.emit(
+            "nifty://import-item-added",
+            ImportItemAddedEvent {
+                batch_id: batch_id.clone(),
+                slot_id: Some(slot_id),
+                completed: created.len(),
+                total,
+                item,
+            },
+        );
     }
+
+    let _ = app.emit(
+        "nifty://import-batch-done",
+        ImportBatchDoneEvent {
+            batch_id,
+            completed: created.len(),
+            total,
+            error: None,
+        },
+    );
 
     Ok(created)
 }
@@ -433,71 +682,163 @@ async fn ingest_paths(
     collection_id: Option<String>,
     source_url: Option<&str>,
 ) -> Result<Vec<Item>, String> {
+    let total = paths.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let batch_id = Uuid::new_v4().to_string();
+    let ghosts: Vec<ImportGhostPreview> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let p = PathBuf::from(raw);
+            let is_vid = is_video_extension(&p);
+            ImportGhostPreview {
+                slot_id: format!("{batch_id}-{idx}"),
+                preview_path: if is_vid { None } else { Some(raw.clone()) },
+                is_video: is_vid,
+                label: if is_vid {
+                    "Compressing video…".to_string()
+                } else {
+                    "Importing…".to_string()
+                },
+            }
+        })
+        .collect();
+
+    let has_video = ghosts.iter().any(|g| g.is_video);
+    let _ = app.emit(
+        "nifty://import-batch-start",
+        ImportBatchStartEvent {
+            batch_id: batch_id.clone(),
+            total,
+            label: if total == 1 {
+                if has_video {
+                    "Compressing screen recording…".to_string()
+                } else {
+                    "Importing image…".to_string()
+                }
+            } else {
+                format!("Importing {total} items…")
+            },
+            ghosts: ghosts.clone(),
+        },
+    );
+
     let mut created = Vec::new();
-    for raw in paths {
+    for (idx, raw) in paths.into_iter().enumerate() {
+        let slot_id = ghosts[idx].slot_id.clone();
+        let is_vid = ghosts[idx].is_video;
+
+        let _ = app.emit(
+            "nifty://import-batch-update",
+            ImportBatchUpdateEvent {
+                batch_id: batch_id.clone(),
+                total,
+                completed: idx,
+                label: if is_vid {
+                    if total == 1 {
+                        "Compressing screen recording…".to_string()
+                    } else {
+                        format!("Compressing clip {} of {}…", idx + 1, total)
+                    }
+                } else if total == 1 {
+                    "Importing image…".to_string()
+                } else {
+                    format!("Importing {} of {}…", idx + 1, total)
+                },
+                ghosts: None,
+            },
+        );
+
         let path = PathBuf::from(&raw);
         let app_dir = state.app_dir.clone();
         let path_clone = path.clone();
 
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = match tokio::task::spawn_blocking(move || {
             media::save_media_from_path(&app_dir, &path_clone)
         })
         .await
-        .map_err(|e| format!("Media import task failed: {e}"))??;
+        .map_err(|e| format!("Media import task failed: {e}"))
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) | Err(err) => {
+                let _ = app.emit(
+                    "nifty://import-batch-done",
+                    ImportBatchDoneEvent {
+                        batch_id,
+                        completed: created.len(),
+                        total,
+                        error: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
+        };
 
         let title = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Media".to_string());
 
-        let (item, model_ready) = {
-            let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-            let ready = db.get_settings_dto(resolve_mcp_binary_path()).model_ready;
-            let status = if ready { "analyzing" } else { "no_model" };
-            let item = db.insert_item(
-                &saved.id,
-                &title,
-                &saved.media_type,
-                saved.duration_ms,
-                &saved.file_path,
-                &saved.thumb_path,
-                source_url,
-                saved.width,
-                saved.height,
-                &saved.colors,
-                status,
-                collection_id.as_deref(),
-            )?;
-            (item, ready)
+        let item = match finalize_saved_item(
+            &app,
+            &state,
+            saved,
+            &title,
+            collection_id.clone(),
+            source_url,
+        ) {
+            Ok(it) => it,
+            Err(err) => {
+                let _ = app.emit(
+                    "nifty://import-batch-done",
+                    ImportBatchDoneEvent {
+                        batch_id,
+                        completed: created.len(),
+                        total,
+                        error: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
         };
 
-        if model_ready {
-            spawn_local_gemma_analysis(
-                app.clone(),
-                Arc::clone(&state.db),
-                Arc::clone(&state.ai_semaphore),
-                Arc::clone(&state.taste_generations),
-                item.id.clone(),
-                item.media_type.clone(),
-                item.file_path.clone(),
-                item.thumb_path.clone(),
-                item.duration_ms,
-            );
-        }
-        created.push(item);
+        created.push(item.clone());
+        let _ = app.emit(
+            "nifty://import-item-added",
+            ImportItemAddedEvent {
+                batch_id: batch_id.clone(),
+                slot_id: Some(slot_id),
+                completed: created.len(),
+                total,
+                item,
+            },
+        );
     }
+
+    let _ = app.emit(
+        "nifty://import-batch-done",
+        ImportBatchDoneEvent {
+            batch_id,
+            completed: created.len(),
+            total,
+            error: None,
+        },
+    );
+
     Ok(created)
 }
 
-fn ingest_bytes(
-    app: AppHandle,
+fn finalize_saved_item(
+    app: &AppHandle,
     state: &State<'_, AppState>,
-    bytes: &[u8],
+    saved: media::SavedMedia,
     title: &str,
     collection_id: Option<String>,
     source_url: Option<&str>,
 ) -> Result<Item, String> {
-    let saved = media::save_image_bytes(&state.app_dir, bytes)?;
     let (item, model_ready) = {
         let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
         let ready = db.get_settings_dto(resolve_mcp_binary_path()).model_ready;
@@ -521,7 +862,7 @@ fn ingest_bytes(
 
     if model_ready {
         spawn_local_gemma_analysis(
-            app,
+            app.clone(),
             Arc::clone(&state.db),
             Arc::clone(&state.ai_semaphore),
             Arc::clone(&state.taste_generations),
@@ -533,6 +874,18 @@ fn ingest_bytes(
         );
     }
     Ok(item)
+}
+
+fn ingest_bytes(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    bytes: &[u8],
+    title: &str,
+    collection_id: Option<String>,
+    source_url: Option<&str>,
+) -> Result<Item, String> {
+    let saved = media::save_image_bytes(&state.app_dir, bytes)?;
+    finalize_saved_item(&app, state, saved, title, collection_id, source_url)
 }
 
 #[tauri::command]
@@ -724,6 +1077,100 @@ fn toggle_item_collection(
     }
 
     Ok(item)
+}
+
+#[tauri::command]
+fn bulk_add_to_collection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_ids: Vec<String>,
+    collection_id: String,
+) -> Result<usize, String> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let count = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        for id in &item_ids {
+            db.add_item_to_collection(id, &collection_id)?;
+        }
+        item_ids.len()
+    };
+
+    schedule_collection_taste_refresh(
+        app,
+        Arc::clone(&state.db),
+        Arc::clone(&state.ai_semaphore),
+        Arc::clone(&state.taste_generations),
+        collection_id,
+        2500,
+    );
+
+    Ok(count)
+}
+
+#[tauri::command]
+fn bulk_remove_from_collection(
+    state: State<'_, AppState>,
+    item_ids: Vec<String>,
+    collection_id: String,
+) -> Result<usize, String> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+    for id in &item_ids {
+        db.remove_item_from_collection(id, &collection_id)?;
+    }
+    Ok(item_ids.len())
+}
+
+#[tauri::command]
+fn bulk_delete_items_permanently(
+    state: State<'_, AppState>,
+    item_ids: Vec<String>,
+) -> Result<usize, String> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let deleted_paths: Vec<(String, String)> = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        let mut paths = Vec::new();
+        for id in &item_ids {
+            if let Ok(Some((orig, thumb))) = db.delete_item_permanently(id) {
+                paths.push((orig, thumb));
+            }
+        }
+        paths
+    };
+
+    for (orig, thumb) in &deleted_paths {
+        media::remove_media_files(orig, thumb);
+    }
+    Ok(deleted_paths.len())
+}
+
+#[tauri::command]
+fn save_context_pack(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    item_ids: Vec<String>,
+    note: String,
+) -> Result<ContextPack, String> {
+    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+    db.upsert_context_pack(id.as_deref(), &item_ids, &note)
+}
+
+#[tauri::command]
+fn get_active_context_pack(state: State<'_, AppState>) -> Result<Option<ContextPack>, String> {
+    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+    db.get_latest_context_pack()
+}
+
+#[tauri::command]
+fn clear_context_pack(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+    db.delete_context_pack(&id)
 }
 
 // --- Collection Taste & Timeline ---
@@ -1051,12 +1498,18 @@ pub fn run() {
             trash_item,
             restore_item,
             delete_item_permanently,
+            bulk_delete_items_permanently,
             empty_trash,
             list_collections,
             create_collection,
             rename_collection,
             delete_collection,
             toggle_item_collection,
+            bulk_add_to_collection,
+            bulk_remove_from_collection,
+            save_context_pack,
+            get_active_context_pack,
+            clear_context_pack,
             list_taste_history,
             save_manual_taste,
             restore_taste_version,

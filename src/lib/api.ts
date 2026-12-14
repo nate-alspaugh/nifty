@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   ChatReply,
   Collection,
+  ContextPack,
   Item,
   LibraryScope,
   Settings,
@@ -27,6 +28,10 @@ export function formatCollectionRef(name: string, id: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
   return `nifty://collection/${slug || id.slice(0, 8)}`;
+}
+
+export function formatContextRef(id: string): string {
+  return `nifty://context/${id}`;
 }
 
 export function formatDuration(ms: number | null | undefined): string {
@@ -131,6 +136,9 @@ export const api = {
   deleteItemPermanently: (itemId: string) =>
     invoke<void>("delete_item_permanently", { itemId }),
 
+  bulkDeleteItemsPermanently: (itemIds: string[]) =>
+    invoke<number>("bulk_delete_items_permanently", { itemIds }),
+
   emptyTrash: () => invoke<void>("empty_trash"),
 
   listCollections: () => invoke<Collection[]>("list_collections"),
@@ -144,6 +152,24 @@ export const api = {
 
   toggleItemCollection: (itemId: string, collectionId: string) =>
     invoke<Item>("toggle_item_collection", { itemId, collectionId }),
+
+  bulkAddToCollection: (itemIds: string[], collectionId: string) =>
+    invoke<number>("bulk_add_to_collection", { itemIds, collectionId }),
+
+  bulkRemoveFromCollection: (itemIds: string[], collectionId: string) =>
+    invoke<number>("bulk_remove_from_collection", { itemIds, collectionId }),
+
+  // Curated AI Context Packs
+  saveContextPack: (params: { id?: string | null; itemIds: string[]; note: string }) =>
+    invoke<ContextPack>("save_context_pack", {
+      id: params.id ?? null,
+      itemIds: params.itemIds,
+      note: params.note,
+    }),
+
+  getActiveContextPack: () => invoke<ContextPack | null>("get_active_context_pack"),
+
+  clearContextPack: (id: string) => invoke<void>("clear_context_pack", { id }),
 
   // Collection Taste & Timeline
   listTasteHistory: (collectionId: string) =>

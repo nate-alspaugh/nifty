@@ -14,6 +14,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import niftyIcon from "../assets/nifty-icon.png";
 import type { Collection, TopTab } from "../types";
 
 interface TopNavProps {
@@ -108,30 +109,21 @@ export function TopNav({
           </button>
         ) : (
           <div className="flex items-center gap-2.5" data-tauri-drag-region>
-            {/* Minimal geometric Nifty mark */}
-            <div className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[#111113] shadow-xs dark:bg-white">
-              <div className="relative flex h-3.5 w-3.5 items-center justify-center rounded-full border-[2px] border-white dark:border-[#111113]">
-                <span className="absolute -right-[2px] -top-[2px] h-1.5 w-1.5 rounded-full bg-[#FF684A]" />
-              </div>
-            </div>
+            <img
+              src={niftyIcon}
+              alt="Nifty"
+              draggable={false}
+              className="h-7 w-7 drop-shadow-xs"
+            />
             <span className="text-[15px] font-semibold tracking-[-0.015em] text-neutral-900 dark:text-neutral-100">
-              {activeTab === "library" ? "Library" : "Collections"}
+              Nifty
             </span>
           </div>
         )}
       </div>
 
-      {/* Center: Floating Pill Switcher matching reference screenshot */}
+      {/* Center: Floating Pill Switcher */}
       <div className="pointer-events-auto flex items-center rounded-full border border-neutral-200/80 bg-white/95 p-1.5 shadow-[0_6px_24px_-6px_rgba(0,0,0,0.09)] backdrop-blur-md dark:border-neutral-800 dark:bg-[#17171A]/95 dark:shadow-[0_8px_28px_-6px_rgba(0,0,0,0.5)]">
-        <button
-          type="button"
-          onClick={() => searchInputRef.current?.focus()}
-          title="Search (⌘K)"
-          className="flex h-9 w-9 items-center justify-center rounded-full text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-white"
-        >
-          <Search className="h-[16px] w-[16px]" />
-        </button>
-
         <div className="relative flex items-center">
           {/* Anime.js sliding active pill */}
           <div

@@ -91,3 +91,48 @@ export type TopTab = "library" | "collections";
 export type LibraryScope = "all" | "unsorted" | "trash";
 export type SortOrder = "recent" | "oldest";
 export type CollectionViewMode = "grid" | "canvas";
+
+export interface ImportGhostPreview {
+  slotId: string;
+  previewPath: string | null;
+  isVideo: boolean;
+  label: string;
+}
+
+export interface ImportBatchStartEvent {
+  batchId: string;
+  total: number;
+  label: string;
+  ghosts: ImportGhostPreview[];
+}
+
+export interface ImportBatchUpdateEvent {
+  batchId: string;
+  total: number;
+  completed: number;
+  label: string;
+  ghosts: ImportGhostPreview[] | null;
+}
+
+export interface ImportItemAddedEvent {
+  batchId: string;
+  slotId: string | null;
+  completed: number;
+  total: number;
+  item: Item;
+}
+
+export interface ImportBatchDoneEvent {
+  batchId: string;
+  completed: number;
+  total: number;
+  error: string | null;
+}
+
+export interface ContextPack {
+  id: string;
+  note: string;
+  itemIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}

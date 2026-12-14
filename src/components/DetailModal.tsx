@@ -12,7 +12,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Sparkles,
   StickyNote,
   Tag,
@@ -52,9 +51,7 @@ interface DetailModalProps {
   onCreateCollectionForItem: (itemId: string, name: string) => Promise<void>;
   onReanalyze: (itemId: string) => Promise<void>;
   onOpenSettings: () => void;
-  onTrash: (item: Item) => Promise<void>;
-  onRestore: (item: Item) => Promise<void>;
-  onDeletePermanently: (item: Item) => Promise<void>;
+  onDelete: (item: Item) => void;
 }
 
 export function DetailModal({
@@ -78,9 +75,7 @@ export function DetailModal({
   onCreateCollectionForItem,
   onReanalyze,
   onOpenSettings,
-  onTrash,
-  onRestore,
-  onDeletePermanently,
+  onDelete,
 }: DetailModalProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -343,36 +338,14 @@ export function DetailModal({
                 )}
               </button>
 
-              {item.isTrashed ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => onRestore(item)}
-                    title="Restore item"
-                    className="flex h-7 items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-neutral-700 transition hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>Restore</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeletePermanently(item)}
-                    title="Delete permanently"
-                    className="flex h-7 w-7 items-center justify-center rounded-full text-red-500 transition hover:bg-red-50 dark:hover:bg-red-950/40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onTrash(item)}
-                  title="Move to Trash"
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-neutral-400 transition hover:bg-neutral-100 hover:text-red-500 dark:hover:bg-neutral-800 dark:hover:text-red-400"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => onDelete(item)}
+                title="Delete"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-neutral-400 transition hover:bg-neutral-100 hover:text-red-500 dark:hover:bg-neutral-800 dark:hover:text-red-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
 
               <button
                 type="button"

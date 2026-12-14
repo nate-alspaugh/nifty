@@ -103,3 +103,35 @@ input[type="range"].nifty-slider:hover::-webkit-slider-thumb {
 .nifty-grain {
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E");
 }
+
+/* Silky ghost shimmer sweep for incoming media placeholders */
+@keyframes nifty-shimmer-sweep {
+  0% {
+    transform: translateX(-115%);
+  }
+  100% {
+    transform: translateX(115%);
+  }
+}
+
+.nifty-shimmer-sweep {
+  animation: nifty-shimmer-sweep 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Progressive blur-to-crisp reveal when an imported item resolves */
+@keyframes nifty-progressive-reveal {
+  0% {
+    filter: blur(14px);
+    transform: scale(1.045);
+    opacity: 0.72;
+  }
+  100% {
+    filter: blur(0px);
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.nifty-progressive-reveal {
+  animation: nifty-progressive-reveal 440ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}

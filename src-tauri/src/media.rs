@@ -627,3 +627,136 @@ fn digit_bitmap(ch: char) -> [u8; 5] {
         _ => [0b000, 0b000, 0b000, 0b000, 0b000],
     }
 }
+
+/// Composes a slice of `(1-based index, image_path)` references into a single flat
+/// masonry contact board JPEG with crisp numbered badges (`#1`, `#2`, ...) in the
+/// top-left of every tile so multimodal AI agents see an entire collection or context
+/// window at once while staying sharp and token-efficient.
+pub fn build_masonry_board_for_mcp(
+    entries: &[(usize, &str)],
+    board_width: u32,
+) -> Option<(Vec<u8>, &'static str)> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    let col_count: usize = match entries.len() {
+        1 => 1,
+        2 => 2,
+        3..=6 => 3,
+        _ => 4,
+    };
+
+    let pad: u32 = 16;
+    let gutter: u32 = 14;
+    let usable_w = board_width.saturating_sub(pad * 2 + gutter * (col_count as u32 - 1));
+    let col_w = (usable_w / col_count as u32).max(180);
+
+    // Prepare resized RGB tiles with tall-page 2:3 top-crop matching Nifty's UI
+    let mut prepared: Vec<(usize, RgbImage)> = Vec::new();
+    for (num, path_str) in entries {
+        let path = Path::new(path_str);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(mut img) = image::open(path) else {
+            continue;
+        };
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            continue;
+        }
+        // Clamp tall full-page web captures cleanly to top 2:3 band
+        let max_crop_h = ((w as f32) * 1.5).round() as u32;
+        if h > max_crop_h && max_crop_h > 0 {
+            img = img.crop_imm(0, 0, w, max_crop_h);
+        }
+        let (cw, ch) = img.dimensions();
+        let target_h = (((ch as f32) * (col_w as f32) / (cw as f32)).round() as u32).max(80);
+        let tile = img
+            .resize_exact(col_w, target_h, image::imageops::FilterType::Triangle)
+            .to_rgb8();
+        prepared.push((*num, tile));
+    }
+
+    if prepared.is_empty() {
+        return None;
+    }
+
+    // Shortest-column masonry packing
+    let mut col_heights: Vec<u32> = vec![pad; col_count];
+    let mut placements: Vec<(usize, u32, u32, RgbImage)> = Vec::with_capacity(prepared.len());
+
+    for (num, tile) in prepared {
+        let mut best_col = 0usize;
+        for c in 1..col_count {
+            if col_heights[c] < col_heights[best_col] {
+                best_col = c;
+            }
+        }
+        let x = pad + (best_col as u32) * (col_w + gutter);
+        let y = col_heights[best_col];
+        let tile_h = tile.height();
+        col_heights[best_col] = y + tile_h + gutter;
+        placements.push((num, x, y, tile));
+    }
+
+    let board_h = col_heights
+        .into_iter()
+        .max()
+        .unwrap_or(pad * 2)
+        .saturating_sub(gutter)
+        + pad;
+    let board_h = board_h.clamp(220, 2600);
+
+    // Matte dark studio board background (#111114)
+    let mut canvas = RgbImage::from_pixel(board_width, board_h, Rgb([17, 17, 20]));
+    let border_col = Rgb([46, 46, 54]);
+
+    for (num, x, y, tile) in placements {
+        if y >= board_h {
+            continue;
+        }
+        let tw = tile.width();
+        let th = tile.height().min(board_h.saturating_sub(y));
+
+        // Subtle 1px outer frame around each tile
+        if x > 0 && y > 0 {
+            for bx in (x - 1)..=(x + tw).min(board_width - 1) {
+                canvas.put_pixel(bx, y - 1, border_col);
+                if y + th < board_h {
+                    canvas.put_pixel(bx, y + th, border_col);
+                }
+            }
+            for by in y..(y + th).min(board_h) {
+                canvas.put_pixel(x - 1, by, border_col);
+                if x + tw < board_width {
+                    canvas.put_pixel(x + tw, by, border_col);
+                }
+            }
+        }
+
+        // Blit tile pixels
+        for ty in 0..th {
+            for tx in 0..tw {
+                if x + tx < board_width && y + ty < board_h {
+                    canvas.put_pixel(x + tx, y + ty, *tile.get_pixel(tx, ty));
+                }
+            }
+        }
+
+        // High-contrast numbered corner badge (#1, #2, ...) matching Markdown index
+        draw_pin_badge(
+            &mut canvas,
+            (x + 20) as i32,
+            (y + 20) as i32,
+            num,
+            Rgb([17, 17, 20]),
+        );
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    enc.encode_image(&DynamicImage::ImageRgb8(canvas)).ok()?;
+    Some((out.into_inner(), "image/jpeg"))
+}
