@@ -1,6 +1,6 @@
 [package]
 name = "nifty"
-version = "0.1.0"
+version = "0.2.0"
 description = "Nifty — Visual design inspiration library for macOS"
 authors = ["Nate Alspaugh"]
 edition = "2021"
