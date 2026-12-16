@@ -1,13 +1,16 @@
 pub mod ai;
 pub mod colors;
 pub mod db;
+pub mod embed;
 pub mod media;
 pub mod models;
 pub mod url_import;
 
 use db::Database;
+use embed::{EmbedManager, EMBED_MODEL_ID};
 use models::{
-    AnnotationPoint, ChatMessage, ChatReply, Collection, ContextPack, Item, Settings, TasteEntry,
+    AnnotationPoint, ChatMessage, ChatReply, Collection, ContextPack, EmbedStatus, Item, Settings,
+    TasteEntry,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -82,6 +85,123 @@ struct AppState {
     app_dir: PathBuf,
     ai_semaphore: Arc<Semaphore>,
     taste_generations: Arc<Mutex<HashMap<String, u64>>>,
+    embed: Arc<EmbedManager>,
+}
+
+fn build_embed_status(db: &Arc<Mutex<Database>>, embed: &Arc<EmbedManager>) -> EmbedStatus {
+    let (indexed_count, total_count) = db
+        .lock()
+        .map(|g| g.count_embeddings_for_model(EMBED_MODEL_ID))
+        .unwrap_or((0, 0));
+    let (running, device, dtype, dim, last_error) = embed.runtime_info();
+    EmbedStatus {
+        ready: embed.is_env_ready(),
+        running,
+        indexing: embed.indexing.load(std::sync::atomic::Ordering::Relaxed),
+        model: EMBED_MODEL_ID.to_string(),
+        device,
+        dtype,
+        dim,
+        indexed_count,
+        total_count,
+        python_bin: embed.python_bin(),
+        last_error,
+    }
+}
+
+fn spawn_item_embedding(
+    app: AppHandle,
+    db: Arc<Mutex<Database>>,
+    embed: Arc<EmbedManager>,
+    item: Item,
+) {
+    if !embed.is_env_ready() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let embed_clone = Arc::clone(&embed);
+        let item_clone = item.clone();
+        let res = tokio::task::spawn_blocking(move || embed_clone.embed_item(&item_clone)).await;
+        if let Ok(Ok(vec)) = res {
+            if let Ok(guard) = db.lock() {
+                let _ = guard.upsert_item_embedding(&item.id, EMBED_MODEL_ID, &vec);
+            }
+            let status = build_embed_status(&db, &embed);
+            let _ = app.emit("nifty://embed-status", status);
+        }
+    });
+}
+
+fn spawn_background_index_missing(
+    app: AppHandle,
+    db: Arc<Mutex<Database>>,
+    embed: Arc<EmbedManager>,
+    force_all: bool,
+) {
+    if !embed.is_env_ready() {
+        return;
+    }
+    if embed
+        .indexing
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let _ = app.emit("nifty://embed-status", build_embed_status(&db, &embed));
+
+        let item_ids: Vec<String> = {
+            let guard = match db.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    embed.indexing.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            };
+            if force_all {
+                guard
+                    .list_items("all", None, None, "recent")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|it| it.id)
+                    .collect()
+            } else {
+                guard
+                    .list_unindexed_item_ids(EMBED_MODEL_ID)
+                    .unwrap_or_default()
+            }
+        };
+
+        // Warm up EmbeddingGemma 2 worker even if library is already indexed so search is instant
+        let embed_warm = Arc::clone(&embed);
+        let _ = tokio::task::spawn_blocking(move || embed_warm.warm_up()).await;
+        let _ = app.emit("nifty://embed-status", build_embed_status(&db, &embed));
+
+        for id in item_ids {
+            let maybe_item = db.lock().ok().and_then(|g| g.get_item(&id).ok().flatten());
+            let Some(item) = maybe_item else { continue };
+            let embed_c = Arc::clone(&embed);
+            let item_c = item.clone();
+            if let Ok(Ok(vec)) =
+                tokio::task::spawn_blocking(move || embed_c.embed_item(&item_c)).await
+            {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.upsert_item_embedding(&item.id, EMBED_MODEL_ID, &vec);
+                }
+                let _ = app.emit("nifty://embed-status", build_embed_status(&db, &embed));
+            }
+        }
+
+        embed.indexing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.emit("nifty://embed-status", build_embed_status(&db, &embed));
+    });
 }
 
 fn resolve_mcp_binary_path() -> String {
@@ -203,6 +323,7 @@ fn spawn_local_gemma_analysis(
     db: Arc<Mutex<Database>>,
     semaphore: Arc<Semaphore>,
     taste_generations: Arc<Mutex<HashMap<String, u64>>>,
+    embed: Arc<EmbedManager>,
     item_id: String,
     media_type: String,
     file_path: String,
@@ -286,7 +407,14 @@ fn spawn_local_gemma_analysis(
                         &result.tags,
                     ) {
                         let cids = updated.collection_ids.clone();
+                        let updated_for_embed = updated.clone();
                         let _ = app.emit("nifty://item-updated", updated);
+                        spawn_item_embedding(
+                            app.clone(),
+                            Arc::clone(&db),
+                            Arc::clone(&embed),
+                            updated_for_embed,
+                        );
                         cids
                     } else {
                         Vec::new()
@@ -860,12 +988,21 @@ fn finalize_saved_item(
         (item, ready)
     };
 
+    // Immediately index raw pixels into EmbeddingGemma 2 so visual search works even before Gemma 4 finishes
+    spawn_item_embedding(
+        app.clone(),
+        Arc::clone(&state.db),
+        Arc::clone(&state.embed),
+        item.clone(),
+    );
+
     if model_ready {
         spawn_local_gemma_analysis(
             app.clone(),
             Arc::clone(&state.db),
             Arc::clone(&state.ai_semaphore),
             Arc::clone(&state.taste_generations),
+            Arc::clone(&state.embed),
             item.id.clone(),
             item.media_type.clone(),
             item.file_path.clone(),
@@ -916,6 +1053,7 @@ fn reanalyze_item(app: AppHandle, state: State<'_, AppState>, item_id: String) -
         Arc::clone(&state.db),
         Arc::clone(&state.ai_semaphore),
         Arc::clone(&state.taste_generations),
+        Arc::clone(&state.embed),
         item.id.clone(),
         item.media_type.clone(),
         item.file_path.clone(),
@@ -926,39 +1064,68 @@ fn reanalyze_item(app: AppHandle, state: State<'_, AppState>, item_id: String) -
 }
 
 #[tauri::command]
-fn add_tag(state: State<'_, AppState>, item_id: String, tag: String) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.add_tag_to_item(&item_id, &tag)
+fn add_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    tag: String,
+) -> Result<Item, String> {
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.add_tag_to_item(&item_id, &tag)?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
-fn remove_tag(state: State<'_, AppState>, item_id: String, tag: String) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.remove_tag_from_item(&item_id, &tag)
+fn remove_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    tag: String,
+) -> Result<Item, String> {
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.remove_tag_from_item(&item_id, &tag)?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
 fn update_description(
+    app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
     description: String,
 ) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.update_item_description(&item_id, &description)
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.update_item_description(&item_id, &description)?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
 fn update_notes(
+    app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
     notes: String,
 ) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.update_item_notes(&item_id, &notes)
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.update_item_notes(&item_id, &notes)?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
 fn add_annotation(
+    app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
     kind: String,
@@ -967,25 +1134,34 @@ fn add_annotation(
     color: Option<String>,
     timestamp_ms: Option<i64>,
 ) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.add_annotation(
-        &item_id,
-        &kind,
-        &points,
-        &comment,
-        color.as_deref().unwrap_or("#FF5A36"),
-        timestamp_ms,
-    )
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.add_annotation(
+            &item_id,
+            &kind,
+            &points,
+            &comment,
+            color.as_deref().unwrap_or("#FF5A36"),
+            timestamp_ms,
+        )?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
 fn update_annotation_comment(
+    app: AppHandle,
     state: State<'_, AppState>,
     annotation_id: String,
     comment: String,
 ) -> Result<Item, String> {
-    let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
-    db.update_annotation_comment(&annotation_id, &comment)
+    let updated = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        db.update_annotation_comment(&annotation_id, &comment)?
+    };
+    spawn_item_embedding(app, Arc::clone(&state.db), Arc::clone(&state.embed), updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1438,6 +1614,132 @@ async fn test_local_gemma(
     ai::test_local_gemma(&litert_bin, &model_path, &backend).await
 }
 
+#[tauri::command]
+fn get_embed_status(state: State<'_, AppState>) -> EmbedStatus {
+    build_embed_status(&state.db, &state.embed)
+}
+
+#[tauri::command]
+fn reindex_embeddings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_all: Option<bool>,
+) -> Result<EmbedStatus, String> {
+    if !state.embed.is_env_ready() {
+        return Err(
+            "EmbeddingGemma 2 environment not found at ~/.nifty/embed-venv".to_string(),
+        );
+    }
+    spawn_background_index_missing(
+        app,
+        Arc::clone(&state.db),
+        Arc::clone(&state.embed),
+        force_all.unwrap_or(false),
+    );
+    Ok(build_embed_status(&state.db, &state.embed))
+}
+
+#[tauri::command]
+async fn semantic_search_items(
+    state: State<'_, AppState>,
+    scope: Option<String>,
+    collection_id: Option<String>,
+    query: String,
+    sort: Option<String>,
+) -> Result<Vec<Item>, String> {
+    let trimmed = query.trim().to_string();
+    let (all_items, embeddings) = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        let items = db.list_items(
+            scope.as_deref().unwrap_or("all"),
+            collection_id.as_deref(),
+            None,
+            sort.as_deref().unwrap_or("recent"),
+        )?;
+        let vecs = db.list_embeddings_for_model(EMBED_MODEL_ID)?;
+        (items, vecs)
+    };
+
+    if trimmed.is_empty() {
+        return Ok(all_items);
+    }
+
+    let query_vec = if !embeddings.is_empty() && state.embed.is_env_ready() {
+        let embed_c = Arc::clone(&state.embed);
+        let q_c = trimmed.clone();
+        tokio::task::spawn_blocking(move || embed_c.embed_query(&q_c))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+    } else {
+        None
+    };
+
+    Ok(embed::hybrid_rank_items(
+        all_items,
+        &trimmed,
+        query_vec.as_deref(),
+        &embeddings,
+    ))
+}
+
+#[tauri::command]
+async fn find_similar_items(
+    state: State<'_, AppState>,
+    item_id: String,
+    collection_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<Item>, String> {
+    let max_results = limit.unwrap_or(16).clamp(1, 50);
+
+    let (source_item, mut source_vec, candidates, embeddings) = {
+        let db = state.db.lock().map_err(|_| "Database lock failed".to_string())?;
+        let src = db
+            .get_item(&item_id)?
+            .ok_or_else(|| "Item not found".to_string())?;
+        let sv = db.get_item_embedding(&item_id, EMBED_MODEL_ID)?;
+        let list = db.list_items("all", collection_id.as_deref(), None, "recent")?;
+        let vecs = db.list_embeddings_for_model(EMBED_MODEL_ID)?;
+        (src, sv, list, vecs)
+    };
+
+    if source_vec.is_none() && state.embed.is_env_ready() {
+        let embed_c = Arc::clone(&state.embed);
+        let src_c = source_item.clone();
+        if let Ok(Ok(vec)) = tokio::task::spawn_blocking(move || embed_c.embed_item(&src_c)).await {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.upsert_item_embedding(&source_item.id, EMBED_MODEL_ID, &vec);
+            }
+            source_vec = Some(vec);
+        }
+    }
+
+    let Some(sv) = source_vec else {
+        return Err("Index your library with EmbeddingGemma 2 first to find visually similar shots.".to_string());
+    };
+
+    let mut scored: Vec<(f32, Item)> = candidates
+        .into_iter()
+        .filter(|it| it.id != item_id)
+        .filter_map(|it| {
+            let v = embeddings.get(&it.id)?;
+            let sim = embed::cosine_similarity(&sv, v);
+            Some((sim, it))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, it)| it)
+        .collect())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1470,16 +1772,28 @@ pub fn run() {
                 let _ = database.set_setting("pixel_colors_v2", "1");
             }
 
+            let db_arc = Arc::new(Mutex::new(database));
+            let embed_arc = Arc::new(EmbedManager::new(app_dir.clone()));
+
             app.manage(AppState {
-                db: Arc::new(Mutex::new(database)),
+                db: Arc::clone(&db_arc),
                 app_dir,
                 ai_semaphore: Arc::new(Semaphore::new(1)),
                 taste_generations: Arc::new(Mutex::new(HashMap::new())),
+                embed: Arc::clone(&embed_arc),
             });
+
+            // Warm up EmbeddingGemma 2 and gently index any unindexed items in the background
+            spawn_background_index_missing(app.handle().clone(), db_arc, embed_arc, false);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_items,
+            semantic_search_items,
+            find_similar_items,
+            get_embed_status,
+            reindex_embeddings,
             get_item,
             paste_from_clipboard,
             import_from_url,

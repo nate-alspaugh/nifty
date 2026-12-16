@@ -3,26 +3,24 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
-  ChevronDown,
   ClipboardPaste,
-  Clock,
   FolderOpen,
   ImagePlus,
   Layers,
   LayoutGrid,
   Link2,
-  Square,
   Upload,
 } from "lucide-react";
 import { BulkActionBar } from "./components/BulkActionBar";
 import { CanvasV2Preview } from "./components/CanvasV2Preview";
-import { ChatDrawer } from "./components/ChatDrawer";
 import { CollectionCard, NewCollectionCard } from "./components/CollectionCard";
 import { CollectionTasteBanner } from "./components/CollectionTasteBanner";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { ContextTray } from "./components/ContextTray";
 import { CreateCollectionModal } from "./components/CreateCollectionModal";
 import { DetailModal } from "./components/DetailModal";
+import { FloatingAddButton } from "./components/FloatingAddButton";
+import { GridToolbar, type MediaTypeFilter } from "./components/GridToolbar";
 import { ImportProgressBar, type ImportProgressState } from "./components/ImportProgressBar";
 import { ImportUrlModal } from "./components/ImportUrlModal";
 import { MasonryGrid } from "./components/MasonryGrid";
@@ -35,6 +33,7 @@ import type {
   Collection,
   CollectionViewMode,
   ContextPack,
+  EmbedStatus,
   ImportBatchDoneEvent,
   ImportBatchStartEvent,
   ImportBatchUpdateEvent,
@@ -73,6 +72,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TopTab>("library");
   const [sortOrder, setSortOrder] = useState<SortOrder>("recent");
   const [searchQuery, setSearchQuery] = useState("");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaTypeFilter>("all");
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [cardScale, setCardScale] = useState<number>(3);
 
   const [items, setItems] = useState<Item[]>([]);
@@ -101,6 +102,10 @@ export default function App() {
     modelReady: false,
     mcpBinaryPath: "",
   });
+  const [embedStatus, setEmbedStatus] = useState<EmbedStatus | null>(null);
+  const [semanticSearching, setSemanticSearching] = useState(false);
+  const [similarSourceItem, setSimilarSourceItem] = useState<Item | null>(null);
+  const searchNonceRef = useRef(0);
 
   const [showSettings, setShowSettings] = useState(false);
   const [showCreateCollection, setShowCreateCollection] = useState(false);
@@ -141,6 +146,39 @@ export default function App() {
 
   const columnCount = Math.max(2, Math.min(6, 7 - cardScale));
 
+  const filteredItems = useMemo(() => {
+    return items.filter((item) => {
+      if (mediaTypeFilter === "video" && item.mediaType !== "video") return false;
+      if (mediaTypeFilter === "image" && item.mediaType === "video") return false;
+      if (selectedTags.length > 0) {
+        const itemTagSet = new Set(item.tags.map((t) => t.toLowerCase()));
+        for (const tag of selectedTags) {
+          if (!itemTagSet.has(tag.toLowerCase())) return false;
+        }
+      }
+      return true;
+    });
+  }, [items, mediaTypeFilter, selectedTags]);
+
+  const hasActiveFilters = mediaTypeFilter !== "all" || selectedTags.length > 0;
+
+  const handleToggleTagFilter = useCallback((tag: string) => {
+    setSelectedTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag],
+    );
+  }, []);
+
+  const handleClearFilters = useCallback(() => {
+    setMediaTypeFilter("all");
+    setSelectedTags([]);
+  }, []);
+
+  useEffect(() => {
+    setMediaTypeFilter("all");
+    setSelectedTags([]);
+    setSimilarSourceItem(null);
+  }, [activeCollectionId, activeTab]);
+
   const loadCollections = useCallback(async () => {
     try {
       const list = await api.listCollections();
@@ -160,29 +198,75 @@ export default function App() {
   }, []);
 
   const loadItems = useCallback(async () => {
+    const nonce = ++searchNonceRef.current;
+    const trimmed = searchQuery.trim();
     try {
+      if (similarSourceItem) {
+        setSemanticSearching(true);
+        const list = await api.findSimilarItems({
+          itemId: similarSourceItem.id,
+          collectionId: activeCollectionId,
+          limit: 24,
+        });
+        if (searchNonceRef.current === nonce) {
+          setItems(list);
+          setSemanticSearching(false);
+        }
+        return;
+      }
+
+      if (trimmed.length >= 2 && embedStatus?.ready && (embedStatus.indexedCount ?? 0) > 0) {
+        setSemanticSearching(true);
+        const list = await api.semanticSearchItems({
+          scope: "all",
+          collectionId: activeCollectionId,
+          query: trimmed,
+          sort: sortOrder,
+        });
+        if (searchNonceRef.current === nonce) {
+          setItems(list);
+          setSemanticSearching(false);
+        }
+        return;
+      }
+
+      setSemanticSearching(false);
       const list = await api.listItems({
         scope: "all",
         collectionId: activeCollectionId,
-        search: searchQuery,
+        search: trimmed,
         sort: sortOrder,
       });
-      setItems(list);
+      if (searchNonceRef.current === nonce) {
+        setItems(list);
+      }
     } catch (err) {
+      if (searchNonceRef.current === nonce) {
+        setSemanticSearching(false);
+      }
       console.error("Failed loading items", err);
     }
-  }, [activeCollectionId, searchQuery, sortOrder]);
+  }, [activeCollectionId, searchQuery, sortOrder, similarSourceItem, embedStatus?.ready, embedStatus?.indexedCount]);
 
   useEffect(() => {
     api.getSettings().then(setSettings).catch(console.error);
+    api.getEmbedStatus().then(setEmbedStatus).catch(console.error);
     api.getActiveContextPack().then(setContextPack).catch(console.error);
     loadCollections();
     loadAllLibraryItems();
   }, [loadCollections, loadAllLibraryItems]);
 
   useEffect(() => {
+    const trimmed = searchQuery.trim();
+    // Debounce live semantic queries gently (200ms) so fast typing feels butter-smooth
+    if (!similarSourceItem && trimmed.length >= 2 && embedStatus?.ready) {
+      const t = window.setTimeout(() => {
+        loadItems();
+      }, 200);
+      return () => window.clearTimeout(t);
+    }
     loadItems();
-  }, [loadItems]);
+  }, [loadItems, searchQuery, similarSourceItem, embedStatus?.ready]);
 
   // Clear bulk selection when navigating between views or changing search
   useEffect(() => {
@@ -200,6 +284,7 @@ export default function App() {
     let unlistenBatchUpdate: (() => void) | undefined;
     let unlistenItemAdded: (() => void) | undefined;
     let unlistenBatchDone: (() => void) | undefined;
+    let unlistenEmbed: (() => void) | undefined;
 
     listen<string>("nifty://import-progress", (event) => {
       showToast(event.payload);
@@ -345,6 +430,12 @@ export default function App() {
       unlistenTasteDone = fn;
     });
 
+    listen<EmbedStatus>("nifty://embed-status", (event) => {
+      setEmbedStatus(event.payload);
+    }).then((fn) => {
+      unlistenEmbed = fn;
+    });
+
     return () => {
       unlistenItem?.();
       unlistenTasteSync?.();
@@ -354,6 +445,7 @@ export default function App() {
       unlistenBatchUpdate?.();
       unlistenItemAdded?.();
       unlistenBatchDone?.();
+      unlistenEmbed?.();
     };
   }, [loadCollections, showToast]);
 
@@ -477,11 +569,11 @@ export default function App() {
         e.key.toLowerCase() === "a" &&
         !inField &&
         !modalOpen &&
-        items.length > 0 &&
+        filteredItems.length > 0 &&
         (activeTab === "library" || Boolean(activeCollectionId))
       ) {
         e.preventDefault();
-        setSelectedIds(new Set(items.map((it) => it.id)));
+        setSelectedIds(new Set(filteredItems.map((it) => it.id)));
         return;
       }
 
@@ -505,7 +597,7 @@ export default function App() {
     pendingDeleteItems.length,
     selectedItemId,
     selectedIds.size,
-    items,
+    filteredItems,
     activeTab,
     activeCollectionId,
   ]);
@@ -671,12 +763,12 @@ export default function App() {
       setSelectedIds((prev) => {
         const next = new Set(prev);
         if (shiftKey && lastSelectedIdRef.current) {
-          const anchorIdx = items.findIndex((i) => i.id === lastSelectedIdRef.current);
-          const targetIdx = items.findIndex((i) => i.id === item.id);
+          const anchorIdx = filteredItems.findIndex((i) => i.id === lastSelectedIdRef.current);
+          const targetIdx = filteredItems.findIndex((i) => i.id === item.id);
           if (anchorIdx >= 0 && targetIdx >= 0) {
             const [lo, hi] = anchorIdx < targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
             for (let i = lo; i <= hi; i++) {
-              next.add(items[i].id);
+              next.add(filteredItems[i].id);
             }
             return next;
           }
@@ -690,7 +782,7 @@ export default function App() {
       });
       lastSelectedIdRef.current = item.id;
     },
-    [items],
+    [filteredItems],
   );
 
   const handleBulkToggleCollection = async (
@@ -873,36 +965,30 @@ export default function App() {
 
   // Resolve selected item from current grid OR full library catalog (e.g. when opened from Chat!)
   const selectedIndex = useMemo(
-    () => items.findIndex((i) => i.id === selectedItemId),
-    [items, selectedItemId],
+    () => filteredItems.findIndex((i) => i.id === selectedItemId),
+    [filteredItems, selectedItemId],
   );
   const selectedItem = useMemo(() => {
-    if (selectedIndex >= 0) return items[selectedIndex];
+    if (selectedIndex >= 0) return filteredItems[selectedIndex];
     if (!selectedItemId) return null;
     return allLibraryItems.find((i) => i.id === selectedItemId) ?? null;
-  }, [items, selectedIndex, selectedItemId, allLibraryItems]);
+  }, [filteredItems, selectedIndex, selectedItemId, allLibraryItems]);
 
   return (
     <div className="relative flex h-screen flex-col overflow-hidden bg-white text-neutral-900 dark:bg-[#0B0B0D] dark:text-neutral-100">
-      {/* Top Floating Pill Navigation */}
+      {/* Top Minimal Window Bar (Library / Collections anchored left) */}
       <TopNav
         activeTab={activeTab}
         activeCollection={activeCollection}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
         onSelectTab={handleSelectTab}
         onBackFromCollection={() => {
           setActiveCollectionId(null);
           setCollectionViewMode("grid");
         }}
-        onPasteScreenshot={handlePasteScreenshot}
-        onUploadFiles={handleUploadFiles}
-        onImportFromUrl={() => setShowImportUrl(true)}
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
         onOpenSettings={() => setShowSettings(true)}
         modelReady={settings.modelReady}
-        searchInputRef={searchInputRef}
       />
 
       {/* MAIN SCROLLABLE CONTENT */}
@@ -910,39 +996,33 @@ export default function App() {
         {/* VIEW A: LIBRARY */}
         {activeTab === "library" && !activeCollection && (
           <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col">
-            <div className="mb-4 flex items-center justify-end gap-4 pt-1">
-              <div className="flex items-center gap-2 text-neutral-400 dark:text-neutral-500">
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <input
-                  type="range"
-                  min={1}
-                  max={5}
-                  step={1}
-                  value={cardScale}
-                  onChange={(e) => setCardScale(Number(e.target.value))}
-                  aria-label="Grid card size"
-                  className="nifty-slider w-[88px]"
-                />
-                <Square className="h-3.5 w-3.5" />
-              </div>
+            <GridToolbar
+              allScopeItems={items}
+              matchingCount={filteredItems.length}
+              searchQuery={searchQuery}
+              onSearchChange={(q) => {
+                setSimilarSourceItem(null);
+                setSearchQuery(q);
+              }}
+              searchInputRef={searchInputRef}
+              semanticActive={Boolean(embedStatus?.ready && embedStatus.indexedCount > 0)}
+              semanticSearching={semanticSearching}
+              similarSourceItem={similarSourceItem}
+              onClearSimilar={() => setSimilarSourceItem(null)}
+              mediaTypeFilter={mediaTypeFilter}
+              onMediaTypeFilterChange={setMediaTypeFilter}
+              selectedTags={selectedTags}
+              onToggleTagFilter={handleToggleTagFilter}
+              onClearFilters={handleClearFilters}
+              cardScale={cardScale}
+              onCardScaleChange={setCardScale}
+              sortOrder={sortOrder}
+              onSortOrderChange={setSortOrder}
+            />
 
-              <div className="relative flex items-center">
-                <Clock className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-neutral-500" />
-                <select
-                  value={sortOrder}
-                  onChange={(e) => setSortOrder(e.target.value as SortOrder)}
-                  className="h-8 appearance-none rounded-full border border-neutral-200/90 bg-white pl-8 pr-7 text-[12.5px] font-medium text-neutral-700 outline-none transition hover:border-neutral-300 dark:border-neutral-800 dark:bg-[#141417] dark:text-neutral-300"
-                >
-                  <option value="recent">Most recent</option>
-                  <option value="oldest">Oldest first</option>
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-neutral-400" />
-              </div>
-            </div>
-
-            {items.length > 0 || importGhosts.length > 0 ? (
+            {filteredItems.length > 0 || importGhosts.length > 0 ? (
               <MasonryGrid
-                items={items}
+                items={filteredItems}
                 ghosts={importGhosts}
                 justAddedIds={justAddedIds}
                 selectedIds={selectedIds}
@@ -959,34 +1039,49 @@ export default function App() {
                   <ImagePlus className="h-6 w-6 stroke-[1.6]" />
                 </div>
                 <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-neutral-900 dark:text-neutral-100">
-                  {searchQuery
-                    ? `No matches for "${searchQuery}"`
+                  {searchQuery || hasActiveFilters
+                    ? "No matching items"
                     : "Your inspiration board is ready"}
                 </h2>
                 <p className="mt-1.5 max-w-[360px] text-[13.5px] leading-relaxed text-neutral-400 dark:text-neutral-500">
-                  Press ⌘V anywhere to paste screenshots, drag images into this window, or upload from Finder.
+                  {searchQuery || hasActiveFilters
+                    ? "Try clearing a filter or broadening your search."
+                    : "Press ⌘V anywhere to paste screenshots, drag images into this window, or upload from Finder."}
                 </p>
-                <div className="mt-5 flex items-center gap-2.5">
+                {searchQuery || hasActiveFilters ? (
                   <button
                     type="button"
-                    onClick={handlePasteScreenshot}
-                    className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white transition hover:opacity-90 dark:bg-white dark:text-[#111113]"
+                    onClick={() => {
+                      setSearchQuery("");
+                      handleClearFilters();
+                    }}
+                    className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 transition hover:bg-neutral-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-900"
                   >
-                    <ClipboardPaste className="h-3.5 w-3.5" />
-                    <span>Paste Screenshot</span>
-                    <kbd className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] dark:bg-black/15">
-                      ⌘V
-                    </kbd>
+                    <span>Reset search & filters</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleUploadFiles}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 transition hover:bg-neutral-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-900"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>Upload</span>
-                  </button>
-                </div>
+                ) : (
+                  <div className="mt-5 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handlePasteScreenshot}
+                      className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white transition hover:opacity-90 dark:bg-white dark:text-[#111113]"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5" />
+                      <span>Paste Screenshot</span>
+                      <kbd className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] dark:bg-black/15">
+                        ⌘V
+                      </kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUploadFiles}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 transition hover:bg-neutral-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-900"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Upload</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1094,23 +1189,6 @@ export default function App() {
                     </span>
                   </button>
                 </div>
-
-                {collectionViewMode === "grid" && (
-                  <div className="flex items-center gap-2 text-neutral-400 dark:text-neutral-500">
-                    <LayoutGrid className="h-3.5 w-3.5" />
-                    <input
-                      type="range"
-                      min={1}
-                      max={5}
-                      step={1}
-                      value={cardScale}
-                      onChange={(e) => setCardScale(Number(e.target.value))}
-                      aria-label="Grid card size"
-                      className="nifty-slider w-[80px]"
-                    />
-                    <Square className="h-3.5 w-3.5" />
-                  </div>
-                )}
               </div>
             </div>
 
@@ -1124,15 +1202,42 @@ export default function App() {
               onToast={showToast}
             />
 
+            {/* Unified Collection Grid Toolbar (Search · Filter · Size · Sort) */}
+            {collectionViewMode === "grid" && (
+              <GridToolbar
+                allScopeItems={items}
+                matchingCount={filteredItems.length}
+                searchQuery={searchQuery}
+                onSearchChange={(q) => {
+                  setSimilarSourceItem(null);
+                  setSearchQuery(q);
+                }}
+                searchInputRef={searchInputRef}
+                semanticActive={Boolean(embedStatus?.ready && embedStatus.indexedCount > 0)}
+                semanticSearching={semanticSearching}
+                similarSourceItem={similarSourceItem}
+                onClearSimilar={() => setSimilarSourceItem(null)}
+                mediaTypeFilter={mediaTypeFilter}
+                onMediaTypeFilterChange={setMediaTypeFilter}
+                selectedTags={selectedTags}
+                onToggleTagFilter={handleToggleTagFilter}
+                onClearFilters={handleClearFilters}
+                cardScale={cardScale}
+                onCardScaleChange={setCardScale}
+                sortOrder={sortOrder}
+                onSortOrderChange={setSortOrder}
+              />
+            )}
+
             {collectionViewMode === "canvas" ? (
               <CanvasV2Preview
                 collection={activeCollection}
-                items={items}
+                items={filteredItems}
                 onSwitchToGrid={() => setCollectionViewMode("grid")}
               />
-            ) : items.length > 0 || importGhosts.length > 0 ? (
+            ) : filteredItems.length > 0 || importGhosts.length > 0 ? (
               <MasonryGrid
-                items={items}
+                items={filteredItems}
                 ghosts={importGhosts}
                 justAddedIds={justAddedIds}
                 selectedIds={selectedIds}
@@ -1146,29 +1251,46 @@ export default function App() {
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center py-16 text-center">
                 <p className="text-[15px] font-medium text-neutral-800 dark:text-neutral-200">
-                  No screenshots in {activeCollection.name} yet
+                  {searchQuery || hasActiveFilters
+                    ? `No matching items in ${activeCollection.name}`
+                    : `No screenshots in ${activeCollection.name} yet`}
                 </p>
                 <p className="mt-1.5 text-[13px] text-neutral-400 dark:text-neutral-500">
-                  Press ⌘V or drop files here to add straight to this collection.
+                  {searchQuery || hasActiveFilters
+                    ? "Try clearing a filter or broadening your search."
+                    : "Press ⌘V or drop files here to add straight to this collection."}
                 </p>
-                <div className="mt-4 flex items-center gap-2">
+                {searchQuery || hasActiveFilters ? (
                   <button
                     type="button"
-                    onClick={handlePasteScreenshot}
-                    className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white dark:bg-white dark:text-[#111113]"
+                    onClick={() => {
+                      setSearchQuery("");
+                      handleClearFilters();
+                    }}
+                    className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 dark:border-neutral-800 dark:text-neutral-300"
                   >
-                    <ClipboardPaste className="h-3.5 w-3.5" />
-                    <span>Paste (⌘V)</span>
+                    <span>Reset search & filters</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleUploadFiles}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 dark:border-neutral-800 dark:text-neutral-300"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>Upload</span>
-                  </button>
-                </div>
+                ) : (
+                  <div className="mt-4 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePasteScreenshot}
+                      className="inline-flex h-9 items-center gap-2 rounded-full bg-[#111113] px-4 text-[13px] font-medium text-white dark:bg-white dark:text-[#111113]"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5" />
+                      <span>Paste (⌘V)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUploadFiles}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-4 text-[13px] font-medium text-neutral-700 dark:border-neutral-800 dark:text-neutral-300"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Upload</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1182,18 +1304,18 @@ export default function App() {
       {importProgress && (
         <ImportProgressBar
           progress={importProgress}
-          hasBulkBar={selectedIds.size > 0}
+          hasBulkBar={true}
         />
       )}
 
-      {/* FLOATING BULK ACTION BAR */}
-      {selectedIds.size > 0 && (
+      {/* FLOATING BULK ACTION BAR (replaces bottom-center + while multi-selecting) */}
+      {selectedIds.size > 0 ? (
         <BulkActionBar
           selectedItems={selectedItemsList}
-          totalCount={items.length}
+          totalCount={filteredItems.length}
           collections={collections}
           activeCollection={activeCollection}
-          onSelectAll={() => setSelectedIds(new Set(items.map((it) => it.id)))}
+          onSelectAll={() => setSelectedIds(new Set(filteredItems.map((it) => it.id)))}
           onClearSelection={() => {
             setSelectedIds(new Set());
             lastSelectedIdRef.current = null;
@@ -1205,6 +1327,13 @@ export default function App() {
           onRequestDelete={() => {
             if (selectedItemsList.length > 0) setPendingDeleteItems(selectedItemsList);
           }}
+        />
+      ) : (
+        <FloatingAddButton
+          onPasteScreenshot={handlePasteScreenshot}
+          onUploadFiles={handleUploadFiles}
+          onImportFromUrl={() => setShowImportUrl(true)}
+          activeCollectionName={activeCollection?.name}
         />
       )}
 
@@ -1222,15 +1351,6 @@ export default function App() {
           onOpenItem={(itemId) => setSelectedItemId(itemId)}
         />
       )}
-
-      {/* FLOATING BOTTOM-RIGHT CONTEXT-AWARE LOCAL GEMMA 4 CHAT */}
-      <ChatDrawer
-        activeCollection={activeCollection}
-        allItems={allLibraryItems}
-        modelReady={settings.modelReady}
-        onOpenItem={(itemId) => setSelectedItemId(itemId)}
-        onOpenSettings={() => setShowSettings(true)}
-      />
 
       {/* DRAG & DROP OVERLAY */}
       {isDraggingFiles && (
@@ -1253,12 +1373,7 @@ export default function App() {
       {toast && (
         <div
           style={{
-            bottom:
-              selectedIds.size > 0 && importProgress
-                ? 136
-                : selectedIds.size > 0 || importProgress
-                  ? 80
-                  : 24,
+            bottom: importProgress ? 140 : 84,
           }}
           className="pointer-events-none fixed left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#111113] px-4 py-2 text-[13px] font-medium text-white shadow-[0_12px_32px_-8px_rgba(0,0,0,0.35)] transition-[bottom] duration-200 dark:bg-white dark:text-[#111113]"
         >
@@ -1273,13 +1388,16 @@ export default function App() {
           collections={collections}
           modelReady={settings.modelReady}
           canPrev={selectedIndex > 0}
-          canNext={selectedIndex >= 0 && selectedIndex < items.length - 1}
-          onPrev={() => setSelectedItemId(items[selectedIndex - 1].id)}
-          onNext={() => setSelectedItemId(items[selectedIndex + 1].id)}
+          canNext={selectedIndex >= 0 && selectedIndex < filteredItems.length - 1}
+          onPrev={() => setSelectedItemId(filteredItems[selectedIndex - 1].id)}
+          onNext={() => setSelectedItemId(filteredItems[selectedIndex + 1].id)}
           onClose={() => setSelectedItemId(null)}
           onAddTag={handleAddTag}
           onRemoveTag={handleRemoveTag}
-          onTagClick={(tag) => setSearchQuery(tag)}
+          onTagClick={(tag) => {
+            setSelectedTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]));
+            setSelectedItemId(null);
+          }}
           onUpdateDescription={handleUpdateDescription}
           onUpdateNotes={handleUpdateNotes}
           onAddAnnotation={handleAddAnnotation}
@@ -1288,6 +1406,15 @@ export default function App() {
           onToggleCollection={handleToggleCollection}
           onCreateCollectionForItem={handleCreateCollectionForItem}
           onReanalyze={handleReanalyze}
+          onFindSimilar={
+            embedStatus?.ready
+              ? (target) => {
+                  setSelectedItemId(null);
+                  setSearchQuery("");
+                  setSimilarSourceItem(target);
+                }
+              : undefined
+          }
           onOpenSettings={() => {
             setSelectedItemId(null);
             setShowSettings(true);
@@ -1309,6 +1436,16 @@ export default function App() {
       {showSettings && (
         <SettingsModal
           settings={settings}
+          embedStatus={embedStatus}
+          onReindexEmbeddings={async (forceAll) => {
+            try {
+              const next = await api.reindexEmbeddings(forceAll);
+              setEmbedStatus(next);
+              showToast(forceAll ? "Re-indexing library with EmbeddingGemma 2…" : "Indexing library with EmbeddingGemma 2…");
+            } catch (err) {
+              showToast(String(err));
+            }
+          }}
           onClose={() => setShowSettings(false)}
           onSaved={(next) => setSettings(next)}
         />

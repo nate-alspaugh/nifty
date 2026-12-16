@@ -5,6 +5,7 @@ import type {
   ChatReply,
   Collection,
   ContextPack,
+  EmbedStatus,
   Item,
   LibraryScope,
   Settings,
@@ -64,6 +65,35 @@ export const api = {
       search: params.search ?? null,
       sort: params.sort ?? "recent",
     }),
+
+  semanticSearchItems: (params: {
+    scope?: LibraryScope;
+    collectionId?: string | null;
+    query: string;
+    sort?: SortOrder;
+  }) =>
+    invoke<Item[]>("semantic_search_items", {
+      scope: params.scope ?? "all",
+      collectionId: params.collectionId ?? null,
+      query: params.query,
+      sort: params.sort ?? "recent",
+    }),
+
+  findSimilarItems: (params: {
+    itemId: string;
+    collectionId?: string | null;
+    limit?: number;
+  }) =>
+    invoke<Item[]>("find_similar_items", {
+      itemId: params.itemId,
+      collectionId: params.collectionId ?? null,
+      limit: params.limit ?? 16,
+    }),
+
+  getEmbedStatus: () => invoke<EmbedStatus>("get_embed_status"),
+
+  reindexEmbeddings: (forceAll = false) =>
+    invoke<EmbedStatus>("reindex_embeddings", { forceAll }),
 
   getItem: (itemId: string) => invoke<Item | null>("get_item", { itemId }),
 

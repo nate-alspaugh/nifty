@@ -19,15 +19,23 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../lib/api";
-import type { Settings } from "../types";
+import type { EmbedStatus, Settings } from "../types";
 
 interface SettingsModalProps {
   settings: Settings;
+  embedStatus: EmbedStatus | null;
+  onReindexEmbeddings: (forceAll: boolean) => Promise<void>;
   onClose: () => void;
   onSaved: (next: Settings) => void;
 }
 
-export function SettingsModal({ settings, onClose, onSaved }: SettingsModalProps) {
+export function SettingsModal({
+  settings,
+  embedStatus,
+  onReindexEmbeddings,
+  onClose,
+  onSaved,
+}: SettingsModalProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [modelPath, setModelPath] = useState(settings.modelPath);
   const [litertBin, setLitertBin] = useState(settings.litertBin);
@@ -287,6 +295,73 @@ export function SettingsModal({ settings, onClose, onSaved }: SettingsModalProps
                 {saving ? "Saving…" : "Save"}
               </button>
             </div>
+          </div>
+
+          {/* EMBEDDINGGEMMA 2 MULTIMODAL SEARCH SECTION */}
+          <div className="border-t border-neutral-100 pt-5 dark:border-neutral-800">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-neutral-500" />
+                <div>
+                  <h3 className="text-[13px] font-semibold text-neutral-900 dark:text-white">
+                    EmbeddingGemma 2 Visual Search
+                  </h3>
+                  <p className="text-[11.5px] text-neutral-400">
+                    {embedStatus?.ready
+                      ? `${embedStatus.indexedCount} / ${embedStatus.totalCount} indexed · ${
+                          embedStatus.running
+                            ? `${embedStatus.device.toUpperCase()} ${embedStatus.dtype}`
+                            : "warm on demand"
+                        }`
+                      : "Python sidecar not installed (~/.nifty/embed-venv)"}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!embedStatus?.ready || embedStatus?.indexing}
+                onClick={() =>
+                  onReindexEmbeddings(
+                    Boolean(
+                      embedStatus &&
+                        embedStatus.indexedCount >= embedStatus.totalCount &&
+                        embedStatus.totalCount > 0,
+                    ),
+                  )
+                }
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-neutral-200 px-3.5 text-[12px] font-medium text-neutral-700 transition hover:bg-neutral-50 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${embedStatus?.indexing ? "animate-spin" : ""}`} />
+                <span>
+                  {embedStatus?.indexing
+                    ? "Indexing…"
+                    : embedStatus &&
+                        embedStatus.indexedCount >= embedStatus.totalCount &&
+                        embedStatus.totalCount > 0
+                      ? "Re-index All"
+                      : "Index Library"}
+                </span>
+              </button>
+            </div>
+
+            {embedStatus && embedStatus.totalCount > 0 && (
+              <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-neutral-100 dark:bg-neutral-800">
+                <div
+                  className="h-full rounded-full bg-neutral-900 transition-all duration-300 dark:bg-white"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((embedStatus.indexedCount / embedStatus.totalCount) * 100),
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+
+            {embedStatus?.lastError && (
+              <p className="mt-2 text-[11.5px] text-red-500">{embedStatus.lastError}</p>
+            )}
           </div>
 
           {/* MCP INTEGRATION SECTION */}

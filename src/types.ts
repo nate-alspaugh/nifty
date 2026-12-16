@@ -136,3 +136,17 @@ export interface ContextPack {
   createdAt: number;
   updatedAt: number;
 }
+
+export interface EmbedStatus {
+  ready: boolean;
+  running: boolean;
+  indexing: boolean;
+  model: string;
+  device: string;
+  dtype: string;
+  dim: number;
+  indexedCount: number;
+  totalCount: number;
+  pythonBin: string;
+  lastError: string | null;
+}

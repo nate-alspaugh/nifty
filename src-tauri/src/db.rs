@@ -19,8 +19,10 @@ impl Database {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Failed opening SQLite database: {e}"))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
-            .map_err(|e| format!("Failed configuring SQLite pragmas: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| format!("Failed configuring SQLite pragmas: {e}"))?;
 
         let db = Self { conn };
         db.init_schema()?;
@@ -124,6 +126,14 @@ impl Database {
                     updated_at    INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS item_embeddings (
+                    item_id    TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+                    model      TEXT NOT NULL,
+                    dim        INTEGER NOT NULL,
+                    vector     BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_items_trashed ON items(is_trashed);
                 CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_id);
@@ -131,6 +141,7 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_taste_collection ON collection_taste_history(collection_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_chat_scope ON chat_messages(scope_key, created_at ASC);
                 CREATE INDEX IF NOT EXISTS idx_context_packs_updated ON context_packs(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_item_embeddings_model ON item_embeddings(model);
                 "#,
             )
             .map_err(|e| format!("Failed initializing schema: {e}"))?;
@@ -1337,6 +1348,125 @@ impl Database {
             .execute("DELETE FROM context_packs WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed deleting context pack: {e}"))?;
         Ok(())
+    }
+
+    // ---- Multimodal Embeddings (EmbeddingGemma 2) ----
+
+    pub fn upsert_item_embedding(
+        &self,
+        item_id: &str,
+        model: &str,
+        vector: &[f32],
+    ) -> Result<(), String> {
+        let now = Utc::now().timestamp_millis();
+        let blob = crate::embed::encode_vector_blob(vector);
+        let dim = vector.len() as i64;
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO item_embeddings (item_id, model, dim, vector, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    model = excluded.model,
+                    dim = excluded.dim,
+                    vector = excluded.vector,
+                    updated_at = excluded.updated_at
+                "#,
+                params![item_id, model, dim, blob, now],
+            )
+            .map_err(|e| format!("Failed saving item embedding: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_item_embedding(&self, item_id: &str, model: &str) -> Result<Option<Vec<f32>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT vector FROM item_embeddings WHERE item_id = ?1 AND model = ?2")
+            .map_err(|e| format!("Failed preparing get_item_embedding: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![item_id, model], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| format!("Failed querying get_item_embedding: {e}"))?;
+        match rows.next() {
+            Some(Ok(blob)) => Ok(crate::embed::decode_vector_blob(&blob)),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_embeddings_for_model(
+        &self,
+        model: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT e.item_id, e.vector
+                FROM item_embeddings e
+                INNER JOIN items i ON i.id = e.item_id
+                WHERE e.model = ?1 AND i.is_trashed = 0
+                "#,
+            )
+            .map_err(|e| format!("Failed preparing list_embeddings_for_model: {e}"))?;
+        let rows = stmt
+            .query_map(params![model], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| format!("Failed querying embeddings: {e}"))?;
+
+        let mut map = std::collections::HashMap::new();
+        for row in rows.flatten() {
+            if let Some(vec) = crate::embed::decode_vector_blob(&row.1) {
+                map.insert(row.0, vec);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn count_embeddings_for_model(&self, model: &str) -> (usize, usize) {
+        let indexed: i64 = self
+            .conn
+            .query_row(
+                r#"
+                SELECT COUNT(*)
+                FROM item_embeddings e
+                INNER JOIN items i ON i.id = e.item_id
+                WHERE e.model = ?1 AND i.is_trashed = 0
+                "#,
+                params![model],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items WHERE is_trashed = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        (indexed.max(0) as usize, total.max(0) as usize)
+    }
+
+    pub fn list_unindexed_item_ids(&self, model: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT i.id
+                FROM items i
+                LEFT JOIN item_embeddings e ON e.item_id = i.id AND e.model = ?1
+                WHERE i.is_trashed = 0 AND e.item_id IS NULL
+                ORDER BY i.created_at DESC
+                "#,
+            )
+            .map_err(|e| format!("Failed preparing list_unindexed_item_ids: {e}"))?;
+        let rows = stmt
+            .query_map(params![model], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed querying unindexed items: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 

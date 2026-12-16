@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use nifty_lib::ai::{annotation_region_label, format_timestamp_ms};
 use nifty_lib::db::{default_macos_db_path, slugify, Database};
+use nifty_lib::embed::{hybrid_rank_items, EmbedManager, EMBED_MODEL_ID};
 use nifty_lib::media::{
     build_masonry_board_for_mcp, build_video_storyboard, encode_annotated_for_mcp,
     encode_dynamic_annotated_for_mcp, extract_video_frame,
@@ -15,6 +16,11 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let app_dir = default_macos_db_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("nifty-mcp"));
+    let embed = EmbedManager::new(app_dir);
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -85,7 +91,7 @@ fn main() {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match handle_tool_call(name, &args) {
+                match handle_tool_call(name, &args, &embed) {
                     Ok(content) => json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -224,14 +230,18 @@ fn open_db() -> Result<Database, String> {
     Database::open(&path)
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> Result<Vec<Value>, String> {
+fn handle_tool_call(
+    name: &str,
+    args: &Value,
+    embed: &EmbedManager,
+) -> Result<Vec<Value>, String> {
     let db = open_db()?;
     match name {
         "list_collections" => tool_list_collections(&db),
         "get_collection_taste" => tool_get_collection_taste(&db, args),
         "get_context" => tool_get_context(&db, args),
         "get_item" => tool_get_item(&db, args),
-        "search_inspiration" => tool_search_inspiration(&db, args),
+        "search_inspiration" => tool_search_inspiration(&db, args, embed),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -610,7 +620,11 @@ fn tool_get_item(db: &Database, args: &Value) -> Result<Vec<Value>, String> {
     Ok(content)
 }
 
-fn tool_search_inspiration(db: &Database, args: &Value) -> Result<Vec<Value>, String> {
+fn tool_search_inspiration(
+    db: &Database,
+    args: &Value,
+    embed: &EmbedManager,
+) -> Result<Vec<Value>, String> {
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
@@ -625,7 +639,18 @@ fn tool_search_inspiration(db: &Database, args: &Value) -> Result<Vec<Value>, St
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let items = db.list_items("all", None, Some(query), "recent")?;
+    let embeddings = db.list_embeddings_for_model(EMBED_MODEL_ID).unwrap_or_default();
+    let (items, used_semantic) = if !embeddings.is_empty() && embed.is_env_ready() {
+        let all = db.list_items("all", None, None, "recent")?;
+        if let Ok(qvec) = embed.embed_query(query) {
+            (hybrid_rank_items(all, query, Some(&qvec), &embeddings), true)
+        } else {
+            (db.list_items("all", None, Some(query), "recent")?, false)
+        }
+    } else {
+        (db.list_items("all", None, Some(query), "recent")?, false)
+    };
+
     if items.is_empty() {
         return Ok(vec![json!({
             "type": "text",
@@ -634,8 +659,13 @@ fn tool_search_inspiration(db: &Database, args: &Value) -> Result<Vec<Value>, St
     }
 
     let shown: Vec<&Item> = items.iter().take(limit).collect();
+    let mode_label = if used_semantic {
+        "EmbeddingGemma 2 multimodal + keyword"
+    } else {
+        "keyword"
+    };
     let mut md = format!(
-        "# Search Results for \"{query}\" ({} matches, showing {})\n\n",
+        "# Search Results for \"{query}\" ({} matches, showing {} · {mode_label})\n\n",
         items.len(),
         shown.len()
     );

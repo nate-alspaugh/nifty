@@ -2,9 +2,9 @@
 
 # Nifty
 
-**Local-first visual taste engine for macOS, powered by Rust, on-device Gemma 4, and MCP.**
+**Local-first visual taste engine for macOS, powered by Rust, on-device Gemma 4, EmbeddingGemma 2, and MCP.**
 
-Capture screenshots, screen recordings, and social posts in one keystroke. Circle exact UI details, track how your visual taste evolves over time, and pipe grounded visual context straight into your AI coding agents.
+Capture screenshots, screen recordings, and social posts in one keystroke. Search by pure visual vibe across pixels and notes, circle exact UI details, track how your taste evolves over time, and pipe grounded visual context straight into your AI coding agents.
 
 [![Download for macOS](https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon)-111113?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nate-alspaugh/nifty/releases/latest/download/Nifty-macOS.dmg)
 [![Rust + Tauri v2](https://img.shields.io/badge/Rust-Tauri%20v2-EE2E13?style=for-the-badge&logo=rust&logoColor=white)](#architecture)
@@ -13,7 +13,7 @@ Capture screenshots, screen recordings, and social posts in one keystroke. Circl
 
 <br />
 
-<img src="./docs/assets/nifty-library.png" alt="Nifty macOS Library: Collections, Masonry Grid, and On-Device AI Chat" width="100%" />
+<img src="./docs/assets/nifty-library.png" alt="Nifty macOS Library: Masonry Grid, Visual Search, and Curated Collections" width="100%" />
 
 </div>
 
@@ -24,11 +24,12 @@ Capture screenshots, screen recordings, and social posts in one keystroke. Circl
 Designers and builders constantly collect visual inspiration across screenshots, screen recordings, and X posts, then hit a wall the moment they try to translate that taste into shipped code with an AI agent. Dropping a single screenshot into a prompt lacks context, describing aesthetics in text loses fidelity, and cloud moodboard tools sit disconnected from your IDE.
 
 **Nifty turns raw visual curation into structured, evolving context for AI engineering:**
-- **Zero-friction capture + progressive feedback:** `⌘V` multi-image paste, drag & drop, FFmpeg-compressed screen recordings, and X/web URL ingestion with instant blurred ghost shimmer cards and a live streaming import progress bar.
-- **Curated AI Context Window & Masonry Board Stitcher:** Multi-select exact shots across your library or collections, assemble them in the floating **AI Context Window**, copy a single `nifty://context/<id>` link, and let `nifty-mcp` stitch large sets on the fly in Rust into a crisp masonry contact sheet alongside full per-item highlights.
+- **Multimodal visual search (`EmbeddingGemma 2`):** Search your library by visual vibe (e.g. *"frosted glass card with warm orange glow"*) or jump straight to visually similar shots — runs Google's open 440M text+vision **EmbeddingGemma 2** locally on Apple Silicon MPS (`bfloat16`) and blends 768-d cosine similarity with keyword hits in pure Rust.
+- **Zero-friction capture + progressive feedback:** Centered floating `+` action button, `⌘V` multi-image paste, drag & drop, FFmpeg-compressed screen recordings, and X/web URL ingestion with instant blurred ghost shimmer cards and a live streaming import progress bar.
+- **Inline filtering & Curated AI Context Window:** Filter instantly by media type (Images / Videos) and multi-select tags right alongside search and grid sizing; multi-select shots into the floating **AI Context Window** (`nifty://context/<id>`), where `nifty-mcp` stitches full sets on the fly in Rust into a crisp masonry contact sheet.
 - **Visual grounding (`Box` & `Draw`):** Circle or box exact elements on images or paused video frames, attach critiques, and burn those numbered callouts directly onto the pixels returned over MCP.
 - **Longitudinal taste memory:** Every collection synthesizes a living **Taste Brief** on-device with **Gemma 4** and records a versioned **Taste Evolution Timeline** (`v1 → v2 → v3`) as your direction sharpens over days or weeks.
-- **100% local & private:** Rust core + WAL SQLite + on-device Gemma 4 E2B (`litert-lm` on Apple Silicon GPU) + standalone `nifty-mcp` stdio server. Zero cloud API keys, zero telemetry.
+- **100% local & private:** Rust core + WAL SQLite + on-device Gemma 4 E2B + EmbeddingGemma 2 + standalone `nifty-mcp` stdio server. Zero cloud API keys, zero telemetry.
 
 ---
 
@@ -85,7 +86,8 @@ flowchart LR
         M["media.rs\nFFmpeg H.264 Compress +\nThumbnails + Masonry Stitcher"]
         K["colors.rs\nDeterministic K-Means\nPixel Color Extraction"]
         AI["ai.rs\nLocal Gemma 4 E2B\nvia litert-lm (GPU)"]
-        DB[("SQLite (WAL)\nItems, Collections, Context Packs,\nAnnotations, Taste History")]
+        EM["embed.rs\nEmbeddingGemma 2 (440M)\nText + Vision on Apple MPS"]
+        DB[("SQLite (WAL)\nItems, 768-d Vectors, Context Packs,\nAnnotations, Taste History")]
     end
 
     subgraph Agents["AI Coding Agents"]
@@ -96,6 +98,7 @@ flowchart LR
     A & B & C --> M
     M --> K --> DB
     M --> AI --> DB
+    M --> EM --> DB
     DB <--> MCP <--> IDE
 ```
 
@@ -106,7 +109,13 @@ flowchart LR
 ### Hybrid Deterministic + Multimodal Pipeline (Knowing When *Not* to Use an LLM)
 Early prototypes asked the on-device 2B vision model to output hex palettes alongside descriptions. Small vision models reliably hallucinate generic CSS hex codes (`#FFD700`, `#8B0000`) instead of measuring true surface colors.
 - **Fix:** Pulled color extraction completely out of the LLM prompt and built deterministic **k-means pixel clustering in Rust** ([`src-tauri/src/colors.rs`](./src-tauri/src/colors.rs)) over sampled original pixels.
-- **Outcome:** Instant, exact hex palettes and single-layer zero-flicker mesh backdrops ([`MeshBackdrop.tsx`](./src/components/MeshBackdrop.tsx)), while reserving Gemma 4 strictly for semantic layout critique, tagging, scoped chat, and taste synthesis.
+- **Outcome:** Instant, exact hex palettes and single-layer zero-flicker mesh backdrops ([`MeshBackdrop.tsx`](./src/components/MeshBackdrop.tsx)), while reserving Gemma 4 strictly for semantic layout critique, tagging, and taste synthesis.
+
+### On-Device Multimodal Visual Search with EmbeddingGemma 2
+Keyword search breaks down on visual inspiration libraries — you rarely remember the exact words in an AI description when you're hunting for *"glossy obsidian hardware with orange rim light"*.
+- **Modular 440M Text + Vision Sidecar ([`embed_worker.py`](./src-tauri/scripts/embed_worker.py) & [`embed.rs`](./src-tauri/src/embed.rs)):** Loads `google/embeddinggemma-2` with `audio_config=None` (skipping the 300M audio encoder) on Apple Silicon MPS in `bfloat16` over private stdin/stdout (zero open ports).
+- **Interleaved Pixel + Metadata Vectors (`item_embeddings`):** Every save encodes `<|image|>` (cropping the top hero cleanly on tall web pages) interleaved with its description, tags, designer notes, and highlight comments into a single 768-d L2-normalized `f32` vector stored compactly in SQLite.
+- **Hybrid Rust Ranker + Instant "Similar" Discovery:** Blends EmbeddingGemma 2 cosine similarity (calibrated with an adaptive threshold) with lexical keyword boosts in `< 2ms` in pure Rust — powering `⌘K` live search, one-click **Similar** lookup inside [`DetailModal.tsx`](./src/components/DetailModal.tsx), and semantic `search_inspiration` over MCP.
 
 ### Curated AI Context Windows & On-the-Fly Rust Masonry Board Stitching
 Sending 25 separate full-resolution screenshots over MCP blows up multimodal token budgets, while capping at 6 images drops the rest of a curated moodboard.
@@ -117,8 +126,8 @@ Sending 25 separate full-resolution screenshots over MCP blows up multimodal tok
 - **Instant visual response:** Batch imports emit streaming `nifty://import-batch-*` events from [`lib.rs`](./src-tauri/src/lib.rs), rendering blurred ghost shimmer placeholders immediately as files compress/decode alongside a live bottom progress pill ([`ImportProgressBar.tsx`](./src/components/ImportProgressBar.tsx)).
 - **Vertical cascade choreography:** [`MasonryGrid.tsx`](./src/components/MasonryGrid.tsx) measures each card's true vertical position so rows glide in smoothly top-to-bottom across all columns rather than sweeping column-by-column.
 
-### Scoped On-Device RAG & Chat
-The floating chat drawer ([`ChatDrawer.tsx`](./src/components/ChatDrawer.tsx)) dynamically scopes its retrieval window to either the entire library or the active collection, grounding local Gemma 4 answers in real descriptions, observed palettes, designer notes, and visual highlights with clickable `nifty://item/...` references.
+### Quiet Chrome, Inline Filtering & Floating Capture
+- **Focused navigation:** Minimal top bar with centered `Library | Collections` pill switcher, a unified inline [`GridToolbar.tsx`](./src/components/GridToolbar.tsx) (`Search ⌘K`, `Filter` by Type + multi-select Tags, card size slider, and sort), and a centered floating circular `+` button ([`FloatingAddButton.tsx`](./src/components/FloatingAddButton.tsx)) that yields cleanly to the Bulk Action Bar during multi-select.
 
 ### Lean Video & Social Capture Pipeline
 - **Screen recordings:** Auto-compressed to lean H.264 MP4 via `ffmpeg` with instant poster frames and silent 3-second hover previews in the masonry grid.
@@ -137,7 +146,7 @@ The floating chat drawer ([`ChatDrawer.tsx`](./src/components/ChatDrawer.tsx)) d
 | `get_collection_taste` | `collection`, `max_images?`, `include_board?` | Living Taste Brief, aggregated pixel palette, top recurring tags, designer notes, numbered visual highlights, an on-the-fly stitched Rust masonry board of the full collection, and grounded individual reference screenshots |
 | `get_context` | `ref` (`nifty://context/<id>` or ID prefix), `max_images?`, `include_board?` | Curated AI Context Pack assembled from multi-selected shots: combined palette, notes, burned-in highlights, stitched masonry board, and full-res annotated references |
 | `get_item` | `ref` (`nifty://item/<id>` or UUID prefix) | Full visual description, personal notes, observed swatches, recreate prompt, highlight annotations, and the annotated image (or extracted paused video frame / storyboard) |
-| `search_inspiration` | `query`, `collection?`, `limit?` | Full-text search across descriptions, tags, notes, and annotations |
+| `search_inspiration` | `query`, `limit?`, `include_images?` | Hybrid **EmbeddingGemma 2** multimodal visual+text search blended with keyword matching across pixels, descriptions, tags, notes, and annotations |
 
 ### Wiring `nifty-mcp` Into Your Agent (Antigravity / Cursor / Claude)
 
@@ -173,7 +182,7 @@ Then reference your evolving collections, curated context packs, and pinned shot
 | :--- | :--- |
 | **Desktop Runtime & Backend** | Rust, Tauri v2, Tokio, `rusqlite` (bundled WAL SQLite) |
 | **Frontend & Motion** | React 19, TypeScript, Tailwind CSS, Anime.js v4 |
-| **On-Device Multimodal AI** | Gemma 4 E2B (`.litertlm`) via `litert-lm` on Apple Silicon GPU |
+| **On-Device Multimodal AI** | Gemma 4 E2B (`.litertlm` via `litert-lm`) + **EmbeddingGemma 2** (440M text+vision on Apple Silicon MPS `bfloat16`) |
 | **Media & Color Pipelines** | Rust `image` crate (k-means pixel swatches + annotation burn-in), `ffmpeg` / `ffprobe`, `yt-dlp`, FxTwitter API |
 | **Agent Integration** | Custom standalone Rust MCP server (`nifty-mcp`) |
 | **Distribution** | Signed `.dmg` + Tauri v2 auto-updater (`latest.json` + `.sig`) via GitHub Releases |
@@ -186,24 +195,30 @@ Then reference your evolving collections, curated context packs, and pinned shot
 nifty/
 ├── src/                        # React + TypeScript + Tailwind UI
 │   └── components/
+│       ├── TopNav.tsx                # Minimal header with centered Library | Collections pill
+│       ├── GridToolbar.tsx           # Inline Search (⌘K), Type/Tag filter popover, size slider & sort
+│       ├── FloatingAddButton.tsx     # Centered bottom floating circular + capture menu
 │       ├── MasonryGrid.tsx           # 2:3 tall-capture clamping, 3s video previews, vertical cascade & selection
 │       ├── BulkActionBar.tsx         # Multi-select bar with persistent multi-collection toggle & bulk delete
 │       ├── ContextTray.tsx           # Floating AI Context Window (`nifty://context/<id>`)
 │       ├── ImportProgressBar.tsx     # Live streaming progress pill for batch/URL/video imports
 │       ├── ConfirmDeleteModal.tsx    # Crisp direct-delete confirmation modal
-│       ├── DetailModal.tsx           # Mesh backdrop, swatches, notes, tags, prompts
+│       ├── DetailModal.tsx           # Mesh backdrop, swatches, notes, tags, prompts, Find Similar
 │       ├── AnnotatableImage.tsx      # Box/Draw highlights, paused video pins, crisp pan/zoom
 │       ├── CollectionTasteBanner.tsx # Living Taste Brief + Evolution Timeline modal
-│       ├── ChatDrawer.tsx            # Library & collection-scoped local Gemma 4 chat
 │       └── UpdateBanner.tsx          # Signed Tauri v2 in-app auto-updater UI
-├── src-tauri/src/
-│   ├── lib.rs                  # Tauri commands, streaming import events, debounced taste refresh
-│   ├── db.rs                   # WAL SQLite schema, context_packs, annotations, taste history
-│   ├── ai.rs                   # Local Gemma 4 inference, taste synthesis, scoped chat
-│   ├── colors.rs               # Deterministic Rust k-means pixel color extraction
-│   ├── media.rs                # FFmpeg compression, annotation burn-in, MCP masonry board stitcher
-│   ├── url_import.rs           # X/Twitter (FxTwitter + yt-dlp) & OpenGraph web ingestion
-│   └── bin/nifty_mcp.rs        # Standalone JSON-RPC stdio MCP server (5 tools)
+├── src-tauri/
+│   ├── scripts/
+│   │   └── embed_worker.py     # Managed EmbeddingGemma 2 (text+vision, MPS bfloat16) stdio worker
+│   └── src/
+│       ├── lib.rs              # Tauri commands, streaming imports, auto-indexing, debounced taste refresh
+│       ├── db.rs               # WAL SQLite schema, item_embeddings (768-d BLOBs), context_packs, taste history
+│       ├── embed.rs            # Warm EmbedManager client + pure-Rust cosine similarity & hybrid ranker
+│       ├── ai.rs               # Local Gemma 4 vision tagging & longitudinal taste synthesis
+│       ├── colors.rs           # Deterministic Rust k-means pixel color extraction
+│       ├── media.rs            # FFmpeg compression, annotation burn-in, MCP masonry board stitcher
+│       ├── url_import.rs       # X/Twitter (FxTwitter + yt-dlp) & OpenGraph web ingestion
+│       └── bin/nifty_mcp.rs    # Standalone JSON-RPC stdio MCP server (5 tools, semantic search)
 ├── scripts/publish-release.sh  # Signed DMG + updater bundle + GitHub Release publisher
 ├── .github/workflows/          # Automated macOS release workflow on v* tags
 └── docs/
@@ -217,7 +232,8 @@ nifty/
 
 ### Prerequisites
 - **macOS (Apple Silicon)** with Rust toolchain (`rustup`) and Node.js 20+
-- **Optional (for local AI):** `litert-lm` CLI + Gemma 4 E2B `.litertlm` weights
+- **Optional (for local vision tagging & taste synthesis):** `litert-lm` CLI + Gemma 4 E2B `.litertlm` weights
+- **Optional (for multimodal visual search):** `uv venv --python 3.12 ~/.nifty/embed-venv && uv pip install --python ~/.nifty/embed-venv/bin/python "sentence-transformers[image]>=6.1.0" transformers torch pillow accelerate` (pulls `google/embeddinggemma-2` automatically on first run)
 - **Optional (for video & X URL capture):** `brew install ffmpeg yt-dlp`
 
 ### Development
@@ -243,7 +259,9 @@ npm run tauri build
 - [x] Bulk multi-select, persistent multi-collection tagging, and floating AI Context Window (`nifty://context/<id>`)
 - [x] On-the-fly Rust masonry contact-sheet stitcher + 5-tool standalone MCP server (`nifty-mcp`)
 - [x] Deterministic pixel color extraction + dynamic mesh backdrops
-- [x] On-device Gemma 4 vision tagging, scoped chat, and versioned Taste Evolution Timeline
+- [x] On-device **EmbeddingGemma 2** multimodal visual+text search, **Find Similar**, and semantic MCP `search_inspiration`
+- [x] Inline Type (Images/Videos) + multi-select Tag filters, centered top navigation, and floating bottom-center `+` capture button
+- [x] On-device Gemma 4 vision tagging and versioned Taste Evolution Timeline
 - [x] Freehand circle & box visual highlights (including paused video frames) burned into MCP outputs
 - [x] Signed macOS `.dmg` builds + in-app auto-updater
 - [ ] **V2 Freeform Spatial Canvas** per collection ([design spec](./docs/V2-CANVAS.md))

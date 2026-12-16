@@ -50,6 +50,7 @@ interface DetailModalProps {
   onToggleCollection: (itemId: string, collectionId: string) => Promise<void>;
   onCreateCollectionForItem: (itemId: string, name: string) => Promise<void>;
   onReanalyze: (itemId: string) => Promise<void>;
+  onFindSimilar?: (item: Item) => void;
   onOpenSettings: () => void;
   onDelete: (item: Item) => void;
 }
@@ -74,6 +75,7 @@ export function DetailModal({
   onToggleCollection,
   onCreateCollectionForItem,
   onReanalyze,
+  onFindSimilar,
   onOpenSettings,
   onDelete,
 }: DetailModalProps) {
@@ -337,6 +339,18 @@ export function DetailModal({
                   </>
                 )}
               </button>
+
+              {onFindSimilar && (
+                <button
+                  type="button"
+                  onClick={() => onFindSimilar(item)}
+                  title="Find visually similar (EmbeddingGemma 2)"
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-neutral-200 px-2.5 text-[11.5px] font-medium text-neutral-600 transition hover:border-neutral-300 hover:bg-neutral-50 hover:text-neutral-950 dark:border-neutral-800 dark:text-neutral-300 dark:hover:border-neutral-700 dark:hover:bg-neutral-800 dark:hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Similar</span>
+                </button>
+              )}
 
               <button
                 type="button"

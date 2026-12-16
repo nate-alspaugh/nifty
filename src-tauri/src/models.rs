@@ -125,3 +125,19 @@ pub struct AiAnalysisResult {
     pub colors: Vec<ColorSwatch>,
     pub recreate_prompt: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedStatus {
+    pub ready: bool,
+    pub running: bool,
+    pub indexing: bool,
+    pub model: String,
+    pub device: String,
+    pub dtype: String,
+    pub dim: usize,
+    pub indexed_count: usize,
+    pub total_count: usize,
+    pub python_bin: String,
+    pub last_error: Option<String>,
+}
